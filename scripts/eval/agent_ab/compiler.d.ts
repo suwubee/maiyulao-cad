@@ -410,6 +410,7 @@ declare namespace cad {
 
   class CoachError extends Error { code: string; detail?: any; }
 
+  /** `layout` / `auto_rotate` set the view every DrawingDoc method reads; inspect/query/measure/audit/render/note take their own `layout` / `no_rotate` to override it. */
   function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; max_file_bytes?: number }): DrawingDoc;
   function sketch(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number }): Sketch;
   function solveSketch(spec: object): SolveSketchResult;
@@ -426,7 +427,7 @@ declare namespace cad {
   function schema(verb?: string): Result;
   function create(spec: object, out: string, opts?: Opts): Result;
   /** Materialize a single page of a CAD-exported vector PDF into `*Model_Space` of an `AC1027` DXF/DWG (fails closed on raster-only or high-coverage hybrid scans unless `allowPartialHybrid: true`). */
-  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; allowPartialHybrid?: boolean }): Result;
+  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; allowPartialHybrid?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
   function note(path: string, out: string, notes: object[], opts?: Opts): Result;
   function assert(condition: boolean, message: string, detail?: object): void;
