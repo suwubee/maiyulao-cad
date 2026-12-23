@@ -1,0 +1,25 @@
+name: New tests without the fix
+on:
+  push:
+    branches: ["check/**"]
+permissions:
+  contents: read
+jobs:
+  clippy-census:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - name: Count clippy findings per crate
+        working-directory: rust/cadpeek_rs
+        env:
+          RUSTFLAGS: --cap-lints=warn
+        run: |
+          cargo clippy --workspace --no-default-features --features cli --locked --message-format=json > /tmp/clippy.json || true
+          jq -r 'select(.reason=="compiler-message") | select(.message.spans|length>0) | [.target.name, .message.level, (.message.code.code // "-"), (.message.spans[0].file_name|sub(".*/registry/";"")), (.message.spans[0].line_start|tostring)] | join(" ")' /tmp/clippy.json | sort -u > /tmp/list.txt
+          echo "== per crate"; cut -d' ' -f1 /tmp/list.txt | sort | uniq -c | sort -rn
+          echo "== per lint"; cut -d' ' -f1,3 /tmp/list.txt | sort | uniq -c | sort -rn | head -80
+          echo "== details of small crates"; grep -vE '^(_rust_core|cad_vm|cadpeek_rs|cad_scene_ir) ' /tmp/list.txt
