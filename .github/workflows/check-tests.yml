@@ -1,0 +1,65 @@
+name: Check solid expansion time
+on:
+  push:
+    branches: ["check/**"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: /tmp/target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Build both versions
+        run: |
+          git worktree add /tmp/base 1ec5ca5
+          for v in base fix; do
+            [ $v = base ] && dir=/tmp/base || dir=$PWD
+            (cd $dir/rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad)
+            cp /tmp/target/ci/maiyulao-cad /tmp/$v.bin
+          done
+          sha256sum /tmp/*.bin
+      - name: Fetch public drawings
+        run: |
+          mkdir /tmp/dwg && cp tests/fixtures/public_dwgs/*.dwg /tmp/dwg/ && cd /tmp/dwg
+          base=https://raw.githubusercontent.com/Daugf2527/cad-benchmark-corpus/main/corpus/permissive/autocad-library
+          for f in Connectors "Fuse%20Holders" Indicators Spacers Switches; do curl -fsS -o "${f//%20/_}.dwg" "$base/$f.dwg"; done
+      - name: Compare
+        run: |
+          cat > /tmp/compare.py <<'PY'
+          import collections, json, os, pathlib, subprocess, time
+          def run(version, args, env={}):
+              start = time.time()
+              p = subprocess.run(["/usr/bin/time", "-f", "%M", "-o", "/tmp/rss", f"/tmp/{version}.bin", *args],
+                                 capture_output=True, env={**os.environ, **env})
+              rss = open("/tmp/rss").read().split()[-1]
+              return time.time() - start, int(rss) // 1024, p
+          def nodes(version, drawing):
+              path = "/tmp/trace.jsonl"
+              pathlib.Path(path).unlink(missing_ok=True)
+              run(version, ["inspect", drawing, "--json"], {"MAIYULAO_TRACE_JSONL": path})
+              rows = [json.loads(l) for l in open(path)] if os.path.exists(path) else []
+              rows = [r for r in rows if r["node"].startswith("acis.")]
+              return dict(collections.Counter(r["node"] for r in rows)), [r["data"] for r in rows if r["node"] == "acis.expand"][:2]
+          print("```")
+          for drawing in sorted(pathlib.Path("/tmp/dwg").glob("*.dwg")):
+              best, out = {}, {}
+              for i in range(3):
+                  for v in ("base", "fix"):
+                      t, rss, p = run(v, ["inspect", str(drawing), "--json"])
+                      best[v] = min(best.get(v, (9e9, 0)), (t, rss))
+                      out[v] = (p.returncode, p.stdout)
+              (tb, rb), (tf, rf) = best["base"], best["fix"]
+              print(f"{drawing.name:46} base {tb:7.3f}s {rb:5}MB  fix {tf:7.3f}s {rf:5}MB  same output {out['base'] == out['fix']}  exit {out['fix'][0]}", *nodes("fix", str(drawing)))
+          for verb in ("stats", "query"):
+              for v in ("base", "fix"):
+                  t, rss, p = run(v, [verb, "/tmp/dwg/Switches.dwg", "--json"])
+                  print(verb, v, f"{t:.3f}s", rss, "MB", p.returncode)
+          print("```")
+          PY
+          python3 /tmp/compare.py | tee -a $GITHUB_STEP_SUMMARY
