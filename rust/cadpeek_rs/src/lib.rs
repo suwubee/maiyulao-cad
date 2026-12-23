@@ -11,6 +11,7 @@ pub use cad_scene_ir::components;
 pub(crate) use cad_runtime::curve_cache;
 pub(crate) use cad_runtime::memory_budget;
 pub mod cad_protocol;
+pub(crate) mod cad_recover;
 pub use cad_runtime::cad_flow_step;
 pub use cad_runtime::cad_trace;
 #[cfg(feature = "cli")]
@@ -39,8 +40,10 @@ pub mod health_annotate;
 pub mod json_projection;
 pub use cad_render_assets::lazy_font;
 pub mod mcp_stdio;
+pub(crate) mod pdf_curves;
 pub mod pdf_export;
 pub(crate) mod pdf_guard;
+pub(crate) mod pdf_images;
 pub(crate) mod pdf_ingest;
 pub mod project_audit;
 pub(crate) use cad_runtime::presentation;
