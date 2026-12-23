@@ -4615,6 +4615,31 @@ mod tests {
     }
 
     #[test]
+    fn a_font_over_the_size_limit_does_not_hide_the_others() {
+        const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let resize = |path: &str, len| {
+            fs::File::options().write(true).open(path).unwrap().set_len(len).unwrap();
+        };
+        // The name puts it first, as for the 120 MB collection Source Han Sans ships.
+        let large = write_font(&dir.path().join("SourceHanSans.ttc"), &minimal_font('中'));
+        let usable = write_font(&dir.path().join("other.ttf"), &minimal_font('中'));
+        let roots = [dir.path().to_path_buf()];
+        resize(&large, MAX_FONT_FILE_BYTES + 1);
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(usable.as_str()));
+
+        // Asked for by name: report it and draw with the default font.
+        if let Some((_, default)) = load_font_with_source(None) {
+            let (loaded, warning) = load_font_with_source_checked(Some(&large));
+            assert_eq!(loaded.map(|(_, source)| source), Some(default));
+            assert_eq!(warning, Some(format!("font_unavailable({large})")));
+        }
+
+        resize(&large, MAX_FONT_FILE_BYTES);
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(large.as_str()));
+    }
+
+    #[test]
     fn font_scan_prefers_regular_weight() {
         let dir = tempfile::tempdir().unwrap();
         for weight in ["Black", "Bold", "Irregular", "Regular", "Thin"] {
