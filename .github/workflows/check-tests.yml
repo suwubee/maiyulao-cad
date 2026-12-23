@@ -1,0 +1,92 @@
+name: Check deletes in the draw order
+on:
+  push:
+    branches: ["check/**"]
+permissions:
+  contents: read
+jobs:
+  tests-on-main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Run the new tests on main
+        run: |
+          git worktree add /tmp/base 54722f5
+          cp rust/cadpeek_rs/tests/cli_edit_draw_order.rs /tmp/base/rust/cadpeek_rs/tests/
+          cd /tmp/base/rust/cadpeek_rs
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli --test cli_edit_draw_order
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: /tmp/target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Run the new tests with the fix
+        run: cd rust/cadpeek_rs && cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli --test cli_edit_draw_order
+      - name: Build both versions
+        if: always()
+        run: |
+          git worktree add /tmp/base 54722f5
+          for v in base fix; do
+            [ $v = base ] && dir=/tmp/base || dir=$PWD
+            (cd $dir/rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad)
+            cp /tmp/target/ci/maiyulao-cad /tmp/$v.bin
+          done
+          sha256sum /tmp/*.bin
+      - name: Delete one object at a time
+        if: always()
+        run: |
+          mkdir /tmp/dwg && cp tests/fixtures/public_dwgs/*.dwg /tmp/dwg/
+          cat > /tmp/compare.py <<'PY'
+          import collections, json, os, pathlib, re, subprocess
+          TYPES = {"LINE", "LWPOLYLINE", "ARC", "CIRCLE", "ELLIPSE", "SPLINE", "TEXT", "MTEXT", "HATCH", "INSERT", "POINT"}
+          def cli(version, *args, stdin=None):
+              return subprocess.run([f"/tmp/{version}.bin", *map(str, args)], capture_output=True, input=stdin, timeout=300)
+          total = {v: collections.Counter() for v in ("base", "fix")}
+          changed = collections.Counter()
+          for drawing in sorted(pathlib.Path("/tmp/dwg").glob("*.dwg")):
+              q = cli("base", "query", drawing, "--layout", "Model", "--no-rotate", "--limit", "0", "--json")
+              if q.returncode:
+                  print(drawing.name, "query failed", q.stderr[-200:]); continue
+              data = json.loads(q.stdout)
+              rows = next(v for v in data.values() if isinstance(v, list) and v and isinstance(v[0], dict) and "handle_hex" in v[0]) if any(isinstance(v, list) and v and isinstance(v[0], dict) and "handle_hex" in v[0] for v in data.values()) else []
+              seen, objects = set(), []
+              for r in rows:
+                  kind = r.get("etype") or r.get("type")
+                  if kind in TYPES and not r.get("block_path") and r["handle_hex"] not in seen:
+                      seen.add(r["handle_hex"]); objects.append((r["handle_hex"], kind, r.get("raw_block_name")))
+              step = max(1, len(objects) // 40)
+              objects = objects[::step][:40]
+              count = {v: collections.Counter() for v in ("base", "fix")}
+              for handle, kind, block in objects:
+                  op = {"op": "delete", "etype": kind, "handle_hex": handle}
+                  if kind == "INSERT": op["block"] = block
+                  spec = json.dumps({"snapshot_version": data["snapshot_version"], "operations": [op], "dry_run": True}).encode()
+                  result = {}
+                  for v in ("base", "fix"):
+                      p = cli(v, "annotate", drawing, "--edit", "-", "-o", "/tmp/out.dwg", "--json", stdin=spec)
+                      text = (p.stderr + p.stdout).decode(errors="replace")
+                      if p.returncode == 0: r = "deleted"
+                      elif "draw order" in text: r = "draw order"
+                      elif "reactor" in text: r = "reactor"
+                      elif "extension dictionary" in text: r = "extension dictionary"
+                      elif "unsupported XY" in text or "static XY INSERT" in text: r = "unsupported"
+                      elif "top-level Model" in text or "unknown entity" in text: r = "not a model object"
+                      else: r = re.sub(r"[0-9A-Fx]{3,}", "#", text.strip().splitlines()[0])[:150]
+                      result[v] = r; count[v][r] += 1; total[v][r] += 1
+                  if result["base"] != result["fix"]: changed[(result["base"], result["fix"])] += 1
+              print(f"{drawing.name}: {len(objects)} objects\n   main {dict(count['base'])}\n   fix  {dict(count['fix'])}")
+          print("TOTAL main", dict(total["base"])); print("TOTAL fix ", dict(total["fix"]))
+          for (a, b), n in changed.items(): print(f"changed {n}: {a} -> {b}")
+          PY
+          python3 /tmp/compare.py
