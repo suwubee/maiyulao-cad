@@ -297,6 +297,7 @@ impl Batch {
         mut raw: Value,
         i: usize,
     ) -> Result<Handle, String> {
+        super::field_aliases::normalize(&mut raw);
         let id = take_id(&mut raw)?;
         let kind = raw["type"].as_str().ok_or("missing type")?.to_owned();
         if kind == "hatch"
@@ -409,6 +410,7 @@ impl Batch {
                     let h = self.add(doc, raw, base + i)?;
                     return Ok(json!({"op":"add","handle_hex":hex(h),"id":id}));
                 }
+                super::field_aliases::normalize(&mut raw);
                 let id = take_id(&mut raw)?;
                 let snaps = snap::points(doc, self, &mut raw)?;
                 if let Some(key) = raw.as_object_mut().ok_or("expected object")?.remove("ref") {
@@ -516,6 +518,7 @@ impl Batch {
             let change = run().map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?;
             self.changes.push(change);
         }
+        crate::writeback::remove_draw_order_entries(doc, &self.deleted);
         super::parameters::check(doc)
             .map_err(|e| format!("InvalidArgs: parameter validation: {e}"))?;
         Ok(())

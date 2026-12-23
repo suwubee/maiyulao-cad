@@ -41,6 +41,10 @@ and do not change this tool's render preview. You can also add a point in an
 edit operation with `{"op":"add","type":"point","at":[12.5,-3.25]}`, which
 keeps the existing drawing's point display settings.
 
+`start`/`end` are accepted for `from`/`to` in `line`, `rect` and `dimension`, and
+`text` for `value` in `text`, `mtext` and `multileader`. The same aliases work in
+`add` and `set` edit operations. Use one spelling per field; giving both is an error.
+
 ## MCP and Python
 
 Call `cad_annotate` with these arguments to draw a 4 × 3 m outline with a width dimension.
@@ -418,7 +422,7 @@ Use `query --layout Model --no-rotate --json` for primitive handles or `--instan
 | copy | delta | Keep the source and return new_handle_hex |
 | rotate | center, angle_deg | Rotate counterclockwise about center |
 | scale | center, factor | Uniform positive scale about center |
-| delete | none | Remove the selected entity from the new file |
+| delete | none | Remove the selected entity and its draw order entry from the new file |
 
 The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Use the output snapshot for further edits. Dimensions and viewport entities are excluded from these transforms.
 

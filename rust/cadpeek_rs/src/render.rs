@@ -1422,6 +1422,7 @@ pub(crate) struct TextPlacement<'a> {
     pub(crate) underlined: bool,
     pub(crate) primary_font: &'a str,
     pub(crate) big_font: &'a str,
+    pub(crate) alpha: u8,
 }
 
 impl<'a> TextPlacement<'a> {
@@ -1438,6 +1439,7 @@ impl<'a> TextPlacement<'a> {
             underlined: pt.underlined,
             primary_font: pt.primary_font.as_str(),
             big_font: pt.big_font.as_str(),
+            alpha: 255,
         }
     }
 }
@@ -2231,23 +2233,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         clip_mask: Option<&Mask>,
         clip_rect_opt: Option<(f32, f32, f32, f32)>,
     ) {
-        let TextPlacement {
-            text,
-            anchor_world: [wx, wy],
-            height_world,
-            rot_rad,
-            width_factor,
-            align_x,
-            align_y,
-            underlined,
-            ..
-        } = *placement;
-        let Some(font) = self.font else {
-            return;
-        };
-        if text.is_empty() {
-            return;
-        }
+        let TextPlacement { text, anchor_world: [wx, wy], height_world, rot_rad, width_factor, align_x, align_y, underlined, alpha: text_alpha, .. } = *placement;
+        let Some(font) = self.font else { return; };
+        if text.is_empty() || text_alpha == 0 { return; }
         let px_h = (height_world.abs() * self.proj.px_scale() * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < self.min_text_px_h {
             let est_w = height_world.abs()
@@ -2375,7 +2363,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                             };
                             let ix = sx.round() as i32;
                             let iy = sy.round() as i32;
-                            let a = ((cov as u32) * 215) / 255;
+                            let a = ((cov as u32) * 215 * (text_alpha as u32)) / (255 * 255);
                             for &(dx, dy) in &[
                                 (-1, 0),
                                 (1, 0),
@@ -2464,7 +2452,8 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                                 continue;
                             }
                             let idx = (iy as usize) * stride + (ix as usize) * 4;
-                            let sa = eff_cov;
+                            let sa = (eff_cov * (text_alpha as u32) + 127) / 255;
+                            if sa == 0 { continue; }
                             let inv = 255 - sa;
                             if transparent_bg {
                                 // Porter-Duff SourceOver in premultiplied RGBA (transparent-tile safe)
@@ -2520,7 +2509,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             pb.line_to(sx1, sy1);
             if let Some(p) = pb.finish() {
                 let mut paint = Paint::default();
-                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
+                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, text_alpha));
                 paint.anti_alias = true;
                 let st = Stroke {
                     width: (px_h * 0.075).clamp(0.75, 2.2),
@@ -2585,8 +2574,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             underlined,
             primary_font,
             big_font,
+            alpha: text_alpha,
         } = *placement;
-        if text.is_empty() {
+        if text.is_empty() || text_alpha == 0 {
             return;
         }
         let h_abs = height_world.abs();
@@ -2614,7 +2604,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 let sr = rot_rad.sin();
                 let shx_style = StrokeStyle {
                     rgb,
-                    alpha: 255,
+                    alpha: text_alpha,
                     width: self.shx_stroke_mul,
                     dash: None,
                     force_butt_cap: false,
@@ -2872,7 +2862,8 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             }
             RichPrimitive::PositionedText(pt_data) => {
                 let rgb = self.lut.resolve_resolved(style.color);
-                let placement = TextPlacement::from_rich(pt_data.as_ref());
+                let mut placement = TextPlacement::from_rich(pt_data.as_ref());
+                placement.alpha = style.alpha;
                 self.draw_text_with_shx(&placement, rgb, clip_mask, clip_rect_opt);
             }
         }
@@ -2920,7 +2911,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 max_text_px_h: 112.0,
                 shx_stroke_mul: 0.72,
                 transparent_bg: false,
-                respect_stroke_alpha: false,
+                respect_stroke_alpha: true,
                 label_occ,
                 halo_rgb,
                 scratch_mask: None,
@@ -3081,10 +3072,12 @@ impl RasterEmitter<'_, '_> {
     pub(crate) fn emit_ttf_text(
         &mut self,
         pt_data: &crate::rich_ir::PositionedTextData,
-        rgb: (u8, u8, u8),
+        paint: ((u8, u8, u8), u8),
         clip_id: Option<u32>,
     ) {
-        let placement = TextPlacement::from_rich(pt_data);
+        let (rgb, alpha) = paint;
+        let mut placement = TextPlacement::from_rich(pt_data);
+        placement.alpha = alpha;
         if let Some(id) = clip_id {
             let idx = self.resolve_clip_idx(id);
             match &self.clip_lru[idx].1 {
@@ -3164,6 +3157,7 @@ impl RasterEmitter<'_, '_> {
                     underlined: false,
                     primary_font: "",
                     big_font: "",
+                    alpha: 255,
                 },
                 (25, 70, 140),
                 None,
@@ -3182,6 +3176,7 @@ impl RasterEmitter<'_, '_> {
                     underlined: false,
                     primary_font: "",
                     big_font: "",
+                    alpha: 255,
                 },
                 (25, 70, 140),
                 None,
@@ -3206,6 +3201,7 @@ impl RasterEmitter<'_, '_> {
                         underlined: false,
                         primary_font: "",
                         big_font: "",
+                        alpha: 255,
                     },
                     (25, 70, 140),
                     None,
@@ -3252,9 +3248,13 @@ pub(crate) fn compute_text_greeking_bar(
     }
     let bar_w_px = cap_px.clamp(0.55, 1.5) as f32;
     let area_ratio = (cap_px / f64::from(bar_w_px)).min(1.0);
-    let alpha = (AVG_GLYPH_INK_DENSITY * area_ratio * 255.0)
+    let base_alpha = (AVG_GLYPH_INK_DENSITY * area_ratio * 255.0)
         .round()
-        .clamp(16.0, 140.0) as u8;
+        .clamp(16.0, 140.0);
+    if placement.alpha == 0 {
+        return None;
+    }
+    let alpha = ((base_alpha * f64::from(placement.alpha)) / 255.0).round() as u8;
     let dx = -total_w_world * f64::from(placement.align_x);
     let y_mid = h_abs * (0.5 - f64::from(placement.align_y));
     let (sr, cr) = placement.rot_rad.sin_cos();
@@ -4782,6 +4782,7 @@ mod tests {
             underlined: false,
             primary_font: "",
             big_font: "",
+            alpha: 255,
         };
         // Below 0.15 px cap height -> suppressed completely.
         assert!(compute_text_greeking_bar(&mk(0.10), 10.0, 1.0).is_none());
@@ -4799,5 +4800,78 @@ mod tests {
             compute_text_greeking_bar(&mk(1.10), 20.0, 1.0).expect("greeking bar expected");
         assert!((bar_w2 - 1.10).abs() < 1e-4);
         assert!(alpha2 >= alpha, "taller greeked run must not be fainter than shorter run");
+    }
+
+    #[test]
+    fn full_frame_respects_stroke_alpha_on_tiny_skia_and_vello() {
+        let make_doc = |transparency: acadrust::types::Transparency| {
+            let mut doc = acadrust::CadDocument::new();
+            let mut line = acadrust::entities::Line::from_coords(0.0, 50.0, 0.0, 100.0, 50.0, 0.0);
+            line.common.color = acadrust::types::Color::Rgb { r: 0, g: 0, b: 0 };
+            line.common.transparency = transparency;
+            doc.add_entity(acadrust::EntityType::Line(line)).unwrap();
+            let mut txt = acadrust::entities::Text::with_value(
+                "WATERMARK".to_string(),
+                acadrust::types::Vector3::new(10.0, 10.0, 0.0),
+            )
+            .with_height(15.0);
+            txt.common.color = acadrust::types::Color::Rgb { r: 0, g: 0, b: 0 };
+            txt.common.transparency = transparency;
+            doc.add_entity(acadrust::EntityType::Text(txt)).unwrap();
+            doc
+        };
+        let render_min_luma = |doc: &acadrust::CadDocument, backend: RenderBackend| {
+            let dir = std::env::temp_dir().join(format!(
+                "cadpeek_alpha_{}_{}",
+                std::process::id(),
+                backend.as_str()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dxf = dir.join("in.dxf");
+            let png = dir.join("out.png");
+            acadrust::DxfWriter::new(doc).write_to_file(&dxf).unwrap();
+            let path_s = dxf.to_string_lossy();
+            let out_s = png.to_string_lossy();
+            let (outcome, _) = render_scene(&RenderSceneOpts {
+                path: &path_s,
+                out_path: &out_s,
+                layout: "Model",
+                auto_rotate: false,
+                theme: "light",
+                bbox_override: None,
+                max_px: 200,
+                max_kb: 0,
+                font_path: None,
+                ctb_path: None,
+                coord_grid: false,
+                revcloud_boxes: &[],
+                shx_dir: None,
+                layers: None,
+                labels_path: None,
+                allow_labels_overwrite: false,
+                renderer: backend,
+            })
+            .unwrap();
+            assert!(outcome.ok);
+            let img = image::open(&png).unwrap().to_rgba8();
+            let min_luma = img
+                .pixels()
+                .map(|p| p[0].min(p[1]).min(p[2]))
+                .min()
+                .unwrap_or(255);
+            let _ = std::fs::remove_dir_all(&dir);
+            min_luma
+        };
+        let opaque = make_doc(acadrust::types::Transparency::OPAQUE);
+        let semi = make_doc(acadrust::types::Transparency::Explicit(204));
+        for backend in [RenderBackend::TinySkia, RenderBackend::Vello] {
+            let luma_opaque = render_min_luma(&opaque, backend);
+            let luma_semi = render_min_luma(&semi, backend);
+            assert!(
+                luma_semi > luma_opaque.saturating_add(100),
+                "backend={backend:?}: expected semi-transparent stroke/text to be much lighter than opaque (opaque={luma_opaque}, semi={luma_semi})"
+            );
+        }
     }
 }
