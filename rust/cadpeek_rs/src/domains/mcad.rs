@@ -2762,6 +2762,35 @@ mod tests {
     }
 
     #[test]
+    fn explicit_tolerances_are_converted_with_the_nominal_value() {
+        use acadrust::entities::DimensionLinear;
+
+        let balloon = |insunits: i16, length: f64, text: &str| {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = insunits;
+            let mut dim =
+                DimensionLinear::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(length, 0.0, 0.0));
+            dim.base.definition_point = Vector3::new(length, -length, 0.0);
+            dim.base.text_middle_point = Vector3::new(length / 2.0, -length, 0.0);
+            dim.base.text = text.to_string();
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim)))).unwrap();
+            let pmi = extract_pmi_from_doc(&doc, "part.dxf", "Model", false).unwrap();
+            let b = pmi.balloons.into_iter().find(|b| b.category == "dimension").unwrap();
+            assert_eq!(b.unit, "mm");
+            [b.nominal, b.upper_dev, b.lower_dev, b.min_limit, b.max_limit].map(Option::unwrap)
+        };
+        let close = |got: [f64; 5], want: [f64; 5]| {
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{got:?} != {want:?}");
+        };
+
+        // 1.25 in +/-.005 in, then an asymmetric tolerance.
+        close(balloon(1, 1.25, "1.250 +/-.005"), [31.75, 0.127, -0.127, 31.623, 31.877]);
+        close(balloon(1, 2.0, "2.000 +.010/-.002"), [50.8, 0.254, -0.0508, 50.7492, 51.054]);
+        // Millimetre drawings are unchanged.
+        close(balloon(4, 50.0, "50 +0.02/-0.01"), [50.0, 0.02, -0.01, 49.99, 50.02]);
+    }
+
+    #[test]
     fn test_iso286_handbook_exact_values() {
         // GB/T 1800 / ISO 286-2 handbook verification:
         // 1. Ø40H7 -> 0 / +0.025 mm

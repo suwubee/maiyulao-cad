@@ -1,0 +1,19 @@
+name: Check new tests
+on:
+  push:
+    branches: ["check/**"]
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Run the new tests only
+        working-directory: rust/cadpeek_rs
+        run: |
+          rc=0
+          cargo nextest run --locked --no-fail-fast -p cad-vm -E 'test(array_elements_written_after) | test(flat_map_reads_each)' || rc=1
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli -E 'test(test_stitch_keeps_tables_with_reordered) | test(test_nested_dimension_does_not) | test(explicit_tolerances_are_converted) | test(audit_all_layouts_does_not_add) | binary(cli_query_hidden_instances) | binary(compiler_host_edit_multi_entity) | binary(compiler_host_path_arcs) | binary(compiler_host_query_flags)' || rc=1
+          exit $rc

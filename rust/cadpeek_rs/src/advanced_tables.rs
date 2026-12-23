@@ -3344,6 +3344,34 @@ mod tests {
     }
 
     #[test]
+    fn test_stitch_keeps_tables_with_reordered_columns_apart() {
+        let chunk = |x0: f64, rows: Vec<Vec<&str>>| {
+            make_grid_table([x0, 0.0, x0 + 100.0, 200.0], rows, Some("Bar Schedule"))
+        };
+        let left = || chunk(0.0, vec![vec!["ID", "Qty", "Length"], vec!["A", "1", "2500"]]);
+
+        // Same labels, other order: B would read as quantity 3000 and length 2.
+        let swapped = chunk(120.0, vec![vec!["ID", "Length", "Qty"], vec!["B", "3000", "2"]]);
+        assert!(stitch_split_tables_rs(&[left(), swapped], &[]).is_empty());
+
+        // An extra leading column shifts every shared label by one.
+        let shifted = chunk(
+            120.0,
+            vec![vec!["No", "ID", "Qty", "Length"], vec!["7", "B", "2", "3000"]],
+        );
+        assert!(stitch_split_tables_rs(&[left(), shifted], &[]).is_empty());
+
+        // Case, spacing and an extra trailing column keep the shared labels in place.
+        let trailing = chunk(
+            120.0,
+            vec![vec!["id", "QTY", " Length ", "Note"], vec!["B", "2", "3000", "cut"]],
+        );
+        let stitched = stitch_split_tables_rs(&[left(), trailing], &[]);
+        assert_eq!(stitched.len(), 1);
+        assert_eq!(stitched[0].grid[2], vec!["B", "2", "3000", "cut"]);
+    }
+
+    #[test]
     fn test_malformed_zip_and_cfb_no_panic() {
         assert!(parse_xlsx_sheets_with_merges(b"").is_empty());
         assert!(parse_xlsx_sheets_with_merges(b"PK\x03\x04short").is_empty());

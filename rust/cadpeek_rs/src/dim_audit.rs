@@ -1785,6 +1785,50 @@ mod tests {
     }
 
     #[test]
+    fn test_nested_dimension_does_not_open_a_gap_in_the_chain() {
+        let audit_chain = |spans: &[(f64, f64)]| {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            for &(y0, y1) in spans {
+                for y in [y0, y1] {
+                    doc.add_entity(EntityType::Line(Line::from_coords(0.0, y, 0.0, 1000.0, y, 0.0)))
+                        .unwrap();
+                }
+                doc.add_entity(make_vdim(0.0, y0, y1, -400.0)).unwrap();
+            }
+            doc.add_entity(make_vdim(0.0, 0.0, 10000.0, -800.0)).unwrap();
+            let out = audit_doc(&doc, "Model", false).unwrap();
+            assert_eq!(out.dim_chain_anomalies.len(), 1, "{spans:?}");
+            let chain = &out.dim_chain_anomalies[0];
+            let intervals: Vec<_> = chain
+                .intervals
+                .iter()
+                .map(|iv| (iv.kind, iv.start_xy[1].round(), iv.end_xy[1].round(), iv.span_cad.round()))
+                .collect();
+            (chain.kind, intervals)
+        };
+
+        // 2000..3000 lies inside 0..6000, which reaches the next dimension.
+        assert_eq!(
+            audit_chain(&[(0.0, 6000.0), (2000.0, 3000.0), (6000.0, 10000.0)]),
+            ("chain_overlap", vec![("overlap", 2000.0, 3000.0, 1000.0)])
+        );
+        // The last dimension by start is nested, so the chain still reaches the end.
+        assert_eq!(
+            audit_chain(&[(0.0, 4000.0), (4000.0, 10000.0), (5000.0, 6000.0)]),
+            ("chain_overlap", vec![("overlap", 5000.0, 6000.0, 1000.0)])
+        );
+        // A real gap after a nested dimension is measured from the furthest end.
+        assert_eq!(
+            audit_chain(&[(0.0, 6000.0), (2000.0, 3000.0), (7000.0, 10000.0)]),
+            (
+                "chain_gap",
+                vec![("overlap", 2000.0, 3000.0, 1000.0), ("internal_gap", 6000.0, 7000.0, 1000.0)]
+            )
+        );
+    }
+
+    #[test]
     fn test_chain_boundary_gaps_sum_mismatch_and_rounding_slack() {
         // 1. Boundary gaps: sub-chain covers 400..4500 and 4500..9400 inside overall 0..10000
         let mut doc_bg = CadDocument::new();
