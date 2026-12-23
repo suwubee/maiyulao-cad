@@ -71,7 +71,8 @@ fn union_bbox(acc: &mut Option<[f64; 4]>, b: (f64, f64, f64, f64)) {
     }
 }
 
-const EXTENTS_MAX_EXPANDED: usize = 2_000_000;
+/// The scene walker's default ceiling: a drawing it accepts should not be refused here.
+const EXTENTS_MAX_EXPANDED: usize = cad_kernel::expander::DEFAULT_MAX_EXPANDED_ENTITIES;
 const EXTENTS_MAX_MEMO_ENTRIES: usize = 50_000;
 
 #[derive(Clone, Copy, Default)]
@@ -838,7 +839,8 @@ impl NativeDrawingBuilder {
     pub(crate) fn push_chunk(&mut self, items: Vec<Value>) -> Result<usize, String> {
         let t0 = std::time::Instant::now();
         let chunk_len = items.len();
-        for raw in items {
+        for mut raw in items {
+            super::field_aliases::normalize(&mut raw);
             if let Some(ly) = raw
                 .as_object()
                 .and_then(|o| o.get("layer"))
@@ -1197,6 +1199,21 @@ mod tests {
     }
 
     #[test]
+    fn push_chunk_accepts_field_aliases() {
+        let mut opts = Map::new();
+        opts.insert("units".into(), json!("mm"));
+        let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+        b.push_chunk(vec![
+            json!({"type": "line", "start": [0.0, 0.0], "end": [100.0, 50.0]}),
+            json!({"type": "dimension", "axis": "x", "start": [0.0, 0.0], "end": [240.0, 0.0], "offset": 20.0}),
+        ])
+        .unwrap();
+        // The line is written at once; the dimension is deferred and sets the default height.
+        assert_eq!((b.immediate_count, b.deferred.len()), (1, 1));
+        assert_eq!(infer_dimension_height(&b.deferred), 10.0);
+    }
+
+    #[test]
     fn opt_in_max_entities_validates_bounds_and_summary_return() {
         assert_eq!(
             parse_drawing_limits(None, None).unwrap(),
@@ -1287,5 +1304,39 @@ mod tests {
         assert!((ext[1] - 0.0).abs() < 1e-6, "ymin={}", ext[1]);
         assert!((ext[2] - 100.0).abs() < 1e-6, "xmax={}", ext[2]);
         assert!((ext[3] - 70.0).abs() < 1e-6, "ymax={}", ext[3]);
+    }
+
+    /// One full-size MINSERT grid (200 x 200 cells) of a block holding `lines` lines.
+    fn dense_minsert_extents(lines: usize) -> Result<[f64; 4], String> {
+        let mut opts = Map::new();
+        opts.insert("units".into(), json!("mm"));
+        let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+        let bars: Vec<Value> = (0..lines)
+            .map(|_| json!({"type": "line", "from": [0.0, 0.0], "to": [1.0, 0.5]}))
+            .collect();
+        b.define_block(&json!({ "name": "DENSE", "entities": bars })).unwrap();
+        b.push_chunk(vec![json!({"type": "insert", "block": "DENSE", "at": [0.0, 0.0]})])
+            .unwrap();
+        let handles = b.doc.block_records.get("*Model_Space").unwrap().entity_handles.clone();
+        for h in handles {
+            if let Some(EntityType::Insert(ins)) = b.doc.get_entity_mut(h) {
+                (ins.row_count, ins.column_count) =
+                    (cad_kernel::MAX_MINSERT_DIM, cad_kernel::MAX_MINSERT_DIM);
+                (ins.row_spacing, ins.column_spacing) = (2.0, 2.0);
+            }
+        }
+        fast_model_extents(&b.doc)
+    }
+
+    #[test]
+    fn extents_share_the_kernel_expansion_ceiling_373() {
+        // 60 * 40,000 = 2.4M: above the former 2M cap, below the kernel's 4M.
+        let ext = dense_minsert_extents(60).unwrap();
+        for (got, want) in ext.into_iter().zip([0.0, 0.0, 399.0, 398.5]) {
+            assert!((got - want).abs() < 1e-6, "{ext:?}");
+        }
+        // 110 * 40,000 = 4.4M stays refused.
+        let err = dense_minsert_extents(110).unwrap_err();
+        assert!(err.contains("extents walk exceeded"), "unexpected err: {err}");
     }
 }

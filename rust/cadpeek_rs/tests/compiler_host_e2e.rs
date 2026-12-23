@@ -30,6 +30,34 @@ fn temp_ws() -> tempfile::TempDir {
     tmp
 }
 
+/// Entities read from a drawing can be added to another one without renaming their fields (#243).
+#[test]
+fn e2e_read_fields_can_be_drawn_again() {
+    let ws = temp_ws();
+    let script = r#"
+        const read = (path) => {
+            const doc = cad.open(path);
+            const line = doc.entities({ type: "LINE" })[0];
+            const text = doc.entities({ type: "TEXT" })[0];
+            return { start: line.start, end: line.end, text: text.text };
+        };
+        const a = new cad.Drawing({ units: "mm" });
+        a.line(10, 20, 120, 50);
+        a.text(10, 60, "NOTE", { height: 5 });
+        a.save("source.dxf");
+        const source = read("source.dxf");
+
+        const b = new cad.Drawing({ units: "mm" });
+        b.add({ type: "line", start: source.start, end: source.end });
+        b.add({ type: "text", at: [10, 60], text: source.text, height: 5 });
+        b.save("redrawn.dxf");
+        return { source: source, redrawn: read("redrawn.dxf") };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("redraw script");
+    assert_eq!(out["result"]["source"]["text"], "NOTE");
+    assert_eq!(out["result"]["redrawn"], out["result"]["source"]);
+}
+
 #[test]
 fn e2e_flange_polar_array_compile_and_verify() {
     let ws = temp_ws();
@@ -141,6 +169,42 @@ fn e2e_frozen_layer_summary_and_include_hidden_288() {
     assert_eq!(out["result"]["all_len"], 2);
     assert_eq!(out["result"]["hidden_row"]["layer_hidden"], true);
     assert_eq!(out["result"]["hidden_row"]["layer_frozen"], true);
+}
+
+#[test]
+fn e2e_summary_bbox_is_null_with_reason_when_nothing_is_visible_373() {
+    let ws = temp_ws();
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN_NOTES");
+    frozen.flags.frozen = true;
+    doc.layers.add(frozen).expect("add frozen layer");
+    let mut hidden = Text::new();
+    hidden.value = "HIDDEN_LABEL".to_owned();
+    hidden.height = 10.0;
+    hidden.common.layer = "FROZEN_NOTES".to_owned();
+    doc.add_entity(EntityType::Text(hidden)).expect("add frozen text");
+    acadrust::DxfWriter::new(&doc)
+        .write_to_file(ws.path().join("all_hidden.dxf"))
+        .expect("write fixture dxf");
+
+    let script = r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.line(0, 0, 100, 50);
+        d.save("visible.dxf");
+        const pick = s => ({ bbox: s.bbox, reason: s.bbox_unavailable_reason });
+        return {
+            hidden: pick(cad.open("all_hidden.dxf").summary()),
+            visible: pick(cad.open("visible.dxf").summary()),
+        };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("summary bbox script");
+    assert_eq!(
+        out["result"],
+        serde_json::json!({
+            "hidden": { "bbox": null, "reason": "missing visible layout extents" },
+            "visible": { "bbox": [0, 0, 100, 50], "reason": null },
+        })
+    );
 }
 
 #[test]
