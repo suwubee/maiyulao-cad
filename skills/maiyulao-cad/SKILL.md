@@ -38,7 +38,7 @@ Verify installation and CJK font discovery:
 maiyulao-cad doctor --json
 ```
 
-> **MCP Server Registration (default JS/TS `compiler` profile)**: Add `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. Since `v12.0.0`, the default MCP profile exposes only **`cad_eval`**. See §4 for legacy JSON profiles (`--profile core|aec|mcad|full|extended`).
+> **MCP Server Registration (default JS/TS `compiler` profile)**: Generic MCP clients can use `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. **Codex CLI users should run `codex mcp add maiyulao-cad -- maiyulao-cad mcp` instead of pasting that JSON into `config.toml`.** Since `v12.0.0`, the default MCP profile exposes only **`cad_eval`**. See §4 for legacy JSON profiles (`--profile core|aec|mcad|full|extended`).
 
 ## 1. Core Invariants
 1. **Default to `cad_eval` (MCP) / `maiyulao-cad eval` (CLI) for multi-step CAD workflows** — run `cad.open(path)` once to reuse the in-memory document cache, filter/compute in Rust, and return compact summaries (zero wasted round-trips or image tokens).
@@ -153,6 +153,7 @@ See `examples/apartment.js` and `examples/flange-sketch-ir.js` for complete runn
 - Unified spatial filter: `--layout`, `--bbox xmin,ymin,xmax,ymax` (native negative coords), `--norm u0,v0,u1,v1` (`[0..1]` fractions), `--layer`, `--no-rotate`.
 - Trace a measurement via `source_ref` in `measure --source` or `render --source` (PNG path for highlighting).
 - Raster format override: `render -o view.jpg --format png` writes `view.png`; always read the reported `out_path`.
+- Split-frame PDF: run `render sheets.dwg -o ./out_pdfs --split-frames --format pdf --json`; check `items[].pdf_path` and `combined_pdf_path`. Without `--format pdf`, split frames default to JPEG.
 
 ## 6. Failure Handling & Exit Codes
 - **Exit codes**: `0` = success, `1` = runtime/parse/I/O error, `2` = CLI argument/usage error.
