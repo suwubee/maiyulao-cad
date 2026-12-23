@@ -1,0 +1,60 @@
+name: Check new tests
+on:
+  push:
+    branches: ["check/**"]
+jobs:
+  aliases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Alias tests without the change
+        working-directory: rust/cadpeek_rs
+        run: cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli -E 'binary(cli_create_field_aliases)'
+  inspect-time:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -C force-frame-pointers=yes
+      CARGO_PROFILE_CI_DEBUG: "1"
+      CARGO_PROFILE_CI_STRIP: none
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Build
+        working-directory: rust/cadpeek_rs
+        run: cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad
+      - name: Fetch public drawings
+        run: |
+          mkdir dwg && cd dwg
+          base=https://raw.githubusercontent.com/Daugf2527/cad-benchmark-corpus/main/corpus/permissive/autocad-library
+          for f in Connectors "Fuse%20Holders" Indicators Spacers Switches; do curl -fsS -o "${f//%20/_}.dwg" "$base/$f.dwg"; done
+          ls -l
+      - name: Time and profile
+        run: |
+          bin=$(find . -path '*/ci/maiyulao-cad' -type f | head -1); bin=$(realpath "$bin")
+          out=$GITHUB_STEP_SUMMARY
+          export TIMEFORMAT='%R s wall, %U s cpu'
+          echo '```' >> $out
+          nproc >> $out
+          for f in dwg/*.dwg; do
+            for i in 1 2 3; do
+              { time timeout 300 "$bin" inspect "$f" --json > /tmp/r.json 2> /tmp/e.txt; } 2>> /tmp/t.txt || head -c 400 /tmp/e.txt >> $out
+              echo "$(stat -c %s "$f") $f inspect: $(tail -1 /tmp/t.txt)" >> $out
+            done
+          done
+          { time "$bin" stats dwg/Switches.dwg --json > /tmp/s.json 2> /tmp/e.txt; } 2>> /tmp/t.txt || head -c 400 /tmp/e.txt >> $out
+          echo "Switches stats: $(tail -1 /tmp/t.txt)" >> $out
+          { time "$bin" query dwg/Switches.dwg --json > /tmp/q.json 2> /tmp/e.txt; } 2>> /tmp/t.txt || head -c 400 /tmp/e.txt >> $out
+          echo "Switches query: $(tail -1 /tmp/t.txt)" >> $out
+          "$bin" inspect dwg/Switches.dwg --json | head -c 5000 >> $out || true
+          echo >> $out; echo '```' >> $out
+          MAIYULAO_TRACE_JSONL=/tmp/trace.jsonl "$bin" inspect dwg/Switches.dwg --json > /dev/null
+          { echo '```'; cut -c1-500 /tmp/trace.jsonl | head -60; echo '```'; } >> $out
+          sudo apt-get update -qq; sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" > /dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf record -F 499 -e cpu-clock -g -o /tmp/p.data "$bin" inspect dwg/Switches.dwg --json > /dev/null
+          { echo '```'; perf report -i /tmp/p.data --no-children --stdio -g none --percent-limit 0.7 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-200 | head -45; echo; echo CHILDREN
+            perf report -i /tmp/p.data --children --stdio -g none --percent-limit 3 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-200 | head -80; echo '```'; } >> $out
