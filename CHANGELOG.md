@@ -4,6 +4,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **Text Under a `WIPEOUT` in Loops and `audit`**: `contained_texts` of `measure --loops` and the loop labels and area claims of `audit` no longer include text that a `WIPEOUT` covers, like `query`. `measure --include-occluded` still lists it.
 - **Dimension Text Position (`#507`)**: Dimensions added or moved with `annotate --edit` now place their text at a distance that includes the style's `DIMSCALE`, so the line no longer runs through the text. `DIMSCALE` 0 counts as 1; a given `text_middle_point` is still used as is.
 - **Associative Hatch on Existing Outlines (`#505`)**: `annotate --edit` can now add an associative hatch to an outline that is already in the drawing, with or without holes, and to an outline that already has a hatch. It was refused with `LOSSY_WRITE_REFUSED: unintended edit`. The outline is reported as modified because it stores a link to the hatch.
 - **XREF Origin Placeholder Lines (#275)**: A `LINE (0,0)-(0,0)` in the model space of an external reference no longer pulls the host drawing's `inspect` / `render` bbox to the origin, matching the existing behaviour for top-level and block-nested lines.
