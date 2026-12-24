@@ -10,14 +10,15 @@ lines.forEach((line, i) => {
   const [boundary, options] = JSON.parse("[" + line.slice(8, -2) + "]");
   delete options.layer;
   if (boundary.edges) as_edges += 1;
+  const one = new cad.Drawing({ units: "mm" });
   try {
-    const one = new cad.Drawing({ units: "mm" });
     one.hatch(boundary, options);
     one.save("one_" + i + ".dxf");
     all.hatch(boundary, options);
     good.push(handles[i]);
     index.push(i);
   } catch (e) {
+    try { one.close(); } catch (_) {}
     const why = String(e.message || e).slice(0, 100);
     errors[why] = (errors[why] || 0) + 1;
   }
