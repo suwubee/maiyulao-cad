@@ -1,0 +1,65 @@
+name: The third batch, with and without the fixes
+on:
+  push:
+    branches: ["check/batch-six"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [fixed, main]
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Put the source of main back under the new tests
+        if: matrix.source == 'main'
+        run: git checkout -q 4d75b908 -- rust/cadpeek_rs/src rust/crates/cad-sidecar/src
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Run the tests of the changed areas
+        run: |
+          cd rust/cadpeek_rs
+          code=0
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli \
+            -E 'binary(/compiler_host|annotate|writeback_unified/) or test(/construction_ir|compiler_host/)' 2>&1 | tee out.txt; code=${PIPESTATUS[0]}
+          cargo nextest run --locked --no-fail-fast -p cad-sidecar 2>&1 | tee -a out.txt; [ ${PIPESTATUS[0]} = 0 ] || code=1
+          grep -E "^ +(PASS|FAIL)" out.txt | sort -u >> "$GITHUB_STEP_SUMMARY"
+          echo "=== failed tests"; grep -E "^ +FAIL" out.txt | sed -E 's/\[[^]]*\]//' | sort -u; echo "=== end"
+          exit $code
+  timing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [fixed, main]
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Use the timing test of main
+        if: matrix.source == 'main'
+        run: git checkout -q 4d75b908 -- rust/cadpeek_rs/tests/scene_walker_multi_viewport_perf.rs
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Repeat the timing test while other programs come and go
+        run: |
+          cd rust/cadpeek_rs
+          run() { cargo test --locked -q -p maiyulao-cad --no-default-features --features cli --test scene_walker_multi_viewport_perf "$@"; }
+          run --no-run
+          for _ in $(seq $(( $(nproc) * 2 ))); do
+            ( while :; do timeout 0.0$(( RANDOM % 9 + 1 )) yes > /dev/null; sleep 0.0$(( RANDOM % 9 + 1 )); done ) &
+          done
+          failed=0
+          for _ in $(seq 150); do run -- --exact test_multi_viewport_sublinear_scaling_vs_single_viewport > one.txt 2>&1 || { failed=$((failed + 1)); grep -h "regressed" one.txt || tail -5 one.txt; }; done
+          kill $(jobs -p) || true
+          echo "=== ${{ matrix.source }}: $failed of 150 runs failed"
+          [ $failed = 0 ]
