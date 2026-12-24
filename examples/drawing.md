@@ -433,6 +433,23 @@ Use `query --layout Model --no-rotate --json` for primitive handles or `--instan
 
 The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Use the output snapshot for further edits. Dimensions and viewport entities are excluded from these transforms.
 
+An edit can add dimension styles before its operations run. Give the same `dimension_styles` list as for a new drawing. Sizes are drawing sizes (`DIMSCALE` is 1); all other settings come from the drawing's `Standard` style. A name that already exists is refused.
+
+```json
+{"snapshot_version": "...",
+ "dimension_styles": [{"name": "Plan", "text_height": 2.5, "decimals": 0}],
+ "operations": [{"op": "add", "type": "dimension", "layer": "0", "axis": "x",
+                 "from": [0,0], "to": [5000,0], "offset": 1000, "style": "Plan"}]}
+```
+
+An edit can add linetypes before its operations run. Give the same `linetypes` list as for a new drawing: dashes are positive, gaps negative and dots 0, in drawing units. A name that the drawing already has keeps its pattern, so the same request can be sent twice.
+
+```json
+{"snapshot_version": "...",
+ "linetypes": [{"name": "HIDDEN", "pattern": [6, -3]}],
+ "operations": [{"op": "set", "handle_hex": "38", "linetype": "HIDDEN"}]}
+```
+
 ## Draw a detail sheet
 
 ```sh
