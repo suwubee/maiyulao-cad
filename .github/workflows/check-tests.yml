@@ -17,6 +17,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: taiki-e/install-action@cargo-nextest
       - name: Take one correction out and run the new tests
+        env:
+          RUSTFLAGS: --cap-lints=warn
         run: |
           f=rust/cadpeek_rs/src/drawing/derive/construction.rs
           if [ "${{ matrix.without }}" = anchor ]; then
