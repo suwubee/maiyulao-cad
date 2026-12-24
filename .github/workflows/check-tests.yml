@@ -1,0 +1,50 @@
+name: Spread of the measured viewport ratio, before and after
+on:
+  push:
+    branches: ["check/timing-ratio"]
+permissions:
+  contents: read
+jobs:
+  ratio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Measure both versions of the test on the same machine
+        run: |
+          cd rust/cadpeek_rs
+          T=tests/scene_walker_multi_viewport_perf.rs
+          N=test_multi_viewport_sublinear_scaling_vs_single_viewport
+          cp $T tests/ratio_after.rs
+          git show 4d75b908:rust/cadpeek_rs/$T > tests/ratio_before.rs
+          for v in before after; do
+            sed -i 's/^    let ratio = dt6 \/ dt1;$/&\n    println!("RATIO {ratio:.3}");/' tests/ratio_$v.rs
+            grep -c 'println!("RATIO' tests/ratio_$v.rs
+            cargo test --locked -q -p maiyulao-cad --no-default-features --features cli --test ratio_$v --no-run --message-format=json 2>/dev/null \
+              | grep -o '"executable":"[^"]*ratio_'$v'[^"]*"' | cut -d'"' -f4 > exe_$v
+            cat exe_$v
+          done
+          measure() {
+            for i in $(seq 200); do for v in before after; do
+              $(cat exe_$v) --exact $N --nocapture 2>&1 | grep -o 'RATIO [0-9.]*' | cut -d' ' -f2 >> $1_$v.txt
+            done; done
+            for v in before after; do
+              sort -n $1_$v.txt | awk -v n="$1 $v" '{a[NR]=$1; if ($1>=4) f++} END {printf "=== %-14s runs %d median %.2f p95 %.2f max %.2f over the limit %d\n", n, NR, a[int((NR+1)/2)], a[int(NR*0.95)], a[NR], f+0}'
+            done
+          }
+          measure idle
+          P=()
+          for _ in $(seq $(( $(nproc) * 3 ))); do yes > /dev/null & P+=($!); done
+          measure busy
+          kill "${P[@]}"
+          P=()
+          for _ in $(seq $(( $(nproc) * 6 ))); do
+            ( trap 'exit 0' TERM; while :; do timeout 0.0$(( RANDOM % 9 + 1 )) yes > /dev/null; sleep 0.0$(( RANDOM % 9 + 1 )); done ) & P+=($!)
+          done
+          measure bursts
+          kill "${P[@]}" || true
