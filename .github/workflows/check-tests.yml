@@ -1,0 +1,45 @@
+name: Property tests without fail-fast
+on:
+  push:
+    branches: ["check/own-properties"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Run the tests that use the new flag
+        run: |
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli \
+            --lib --bins --test cli_query_properties --test three_end_contract_parity --test command_dispatch_parity \
+            --test cli_mcp_parity --test mcp_protocol_gating --test api_output_schema_contract
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: [e1d961f0a91da99c1772d2e237374f5bf2d840ff, 6359e54ddb6831aa148458061892b3e3bfa61831, 66ab0937142479d6ccb6abb3bbaba5150a7cf6bb]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check out the commit to measure
+        run: |
+          git fetch -q origin ${{ matrix.commit }} || true
+          git checkout -q ${{ matrix.commit }}
+          git log -1 --oneline
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Smallest stack on which the option parser can be built
+        run: |
+          cd rust/cadpeek_rs
+          t=tests::test_v9_seven_orthogonal_primitives_and_hidden_aliases
+          cargo test --locked --no-run -p maiyulao-cad --no-default-features --features cli --bin maiyulao-cad
+          for k in 2400 2200 2100 2048 2000 1980 1960 1940 1920 1900 1850 1800 1700; do
+            if RUST_MIN_STACK=$((k*1024)) cargo test --locked -q -p maiyulao-cad --no-default-features --features cli --bin maiyulao-cad -- --exact $t >/dev/null 2>&1; then echo "$k KiB ok"; else echo "$k KiB overflows"; fi
+          done
