@@ -7,7 +7,11 @@ permissions:
 jobs:
   ratio:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [bursts, tests]
     env:
       RUSTFLAGS: --cap-lints=warn
     steps:
@@ -21,9 +25,9 @@ jobs:
           cd rust/cadpeek_rs
           T=tests/scene_walker_multi_viewport_perf.rs
           N=test_multi_viewport_sublinear_scaling_vs_single_viewport
-          V="once best7 best15 best30"
+          V="once best7 best20"
           git show 4d75b908:rust/cadpeek_rs/$T > tests/ratio_once.rs
-          for k in 7 15 30; do sed "s/for _ in 0\.\.7 {/for _ in 0..$k {/" $T > tests/ratio_best$k.rs; grep -c "0\.\.$k {" tests/ratio_best$k.rs; done
+          for k in 7 20; do sed "s/for _ in 0\.\.7 {/for _ in 0..$k {/" $T > tests/ratio_best$k.rs; grep -c "0\.\.$k {" tests/ratio_best$k.rs; done
           for v in $V; do
             sed -i 's/^    let ratio = dt6 \/ dt1;$/&\n    println!("RATIO {ratio:.3} {:.1} {:.1}", dt1 * 1e3, dt6 * 1e3);/' tests/ratio_$v.rs
             cargo test --locked -q -p maiyulao-cad --no-default-features --features cli --test ratio_$v --no-run --message-format=json 2>/dev/null \
@@ -32,7 +36,7 @@ jobs:
           done
           measure() {
             echo "load: $(jobs -rp | wc -l) processes, $(cut -d' ' -f1 /proc/loadavg)"
-            for i in $(seq 200); do for v in $V; do
+            for i in $(seq 80); do for v in $V; do
               $(cat exe_$v) --exact $N --nocapture 2>&1 | grep -o 'RATIO .*' | cut -d' ' -f2- >> $1_$v.txt
             done; done
             echo "load: $(jobs -rp | wc -l) processes, $(cut -d' ' -f1 /proc/loadavg)"
@@ -41,11 +45,13 @@ jobs:
             done
           }
           stop() { kill $(jobs -rp) 2>/dev/null; wait 2>/dev/null; pkill -x yes; }
-          for _ in $(seq $(( $(nproc) * 6 ))); do
-            ( while :; do timeout 0.0$(( RANDOM % 9 + 1 )) yes > /dev/null; sleep 0.0$(( RANDOM % 9 + 1 )); done ) &
-          done
-          sleep 5; measure bursts; stop
-          # Like the real run: other test programs of the crate start and end all the time.
-          for _ in $(seq $(nproc)); do ( while :; do $(cat exe_once) > /dev/null 2>&1; done ) & done
-          sleep 5; measure tests; stop
+          if [ ${{ matrix.load }} = bursts ]; then
+            for _ in $(seq $(( $(nproc) * 3 ))); do
+              ( while :; do timeout 0.0$(( RANDOM % 9 + 1 )) yes > /dev/null; sleep 0.0$(( RANDOM % 9 + 1 )); done ) &
+            done
+          else
+            # Like the real run: other test programs of the crate start and end all the time.
+            for _ in $(seq $(nproc)); do ( while :; do $(cat exe_once) > /dev/null 2>&1; done ) & done
+          fi
+          sleep 5; measure ${{ matrix.load }}; stop
           exit 0
