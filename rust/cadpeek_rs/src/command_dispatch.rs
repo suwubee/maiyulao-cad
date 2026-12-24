@@ -1525,6 +1525,7 @@ pub struct Pyo3QueryOpts<'a> {
     pub suggest_links: Option<&'a str>,
     pub dependencies: Option<&'a str>,
     pub include_blocks: bool,
+    pub include_properties: bool,
 }
 
 /// Core implementation of PyO3 `query_file`, wired into read-only `.maiyulao-context.toml`
@@ -1541,6 +1542,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             || opts.include_points
             || opts.include_occluded
             || opts.include_blocks
+            || opts.include_properties
             || opts.count_only
             || opts.group_by.is_some()
             || opts.source.is_some()
@@ -1557,6 +1559,26 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
     crate::with_request_layout_snapshot(opts.path, opts.layout, || pyo3_query_rows_json(opts))
 }
 
+/// The flags of a Python row query for the conflict check that CLI and MCP use. `source` queries
+/// have returned before.
+fn pyo3_query_flags<'a>(opts: &Pyo3QueryOpts<'a>, has_instances: bool) -> QueryFlagSpec<'a> {
+    QueryFlagSpec {
+        has_instances,
+        include_blocks: opts.include_blocks,
+        include_properties: opts.include_properties,
+        all_layouts: opts.layout.eq_ignore_ascii_case("all"),
+        has_block: opts.block_name.is_some(),
+        count_only: opts.count_only,
+        group_by: opts.group_by,
+        offset: opts.offset,
+        is_dir: Path::new(opts.path).is_dir(),
+        has_spatial_filter: opts.bbox.is_some(),
+        has_layer_filter: !opts.layers.is_empty(),
+        has_type_filter: !opts.types.is_empty(),
+        ..Default::default()
+    }
+}
+
 /// Query results already carry the drawing identity as `snapshot_version`; `doc_id` repeats it.
 fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
     let file_path = Path::new(opts.path);
@@ -1570,6 +1592,7 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             || opts.include_points
             || opts.include_occluded
             || opts.include_blocks
+            || opts.include_properties
             || opts.count_only
             || opts.group_by.is_some()
         {
@@ -1601,10 +1624,8 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             "include_blocks requires INSERT instance mode",
         ));
     }
+    pyo3_query_flags(opts, instances).validate()?;
     if opts.count_only || opts.group_by.is_some() {
-        if opts.offset != 0 {
-            return Err(CadError::invalid_args("counts do not accept offset"));
-        }
         let value = crate::scene_ir::QueryPage::counts(
             opts.path,
             opts.layout,
@@ -1639,7 +1660,8 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         instances,
         opts.offset,
         opts.limit,
-    )?;
+    )?
+    .with_properties(opts.path, opts.layout, opts.include_properties)?;
     if instances {
         let mut res = query.instances()?;
         if opts.include_blocks {
@@ -1869,7 +1891,17 @@ pub struct RenderRequest<'a> {
     pub ctx: ContextOpts<'a>,
 }
 
-/// Validate `split_frames` output directory path, format (`jpg|jpeg|pdf`), and PDF crop rejection.
+/// Refuse a region in a mode that does not draw one, instead of ignoring it.
+fn refuse_region(has_region: bool, mode: &str) -> Result<(), CadError> {
+    if has_region {
+        return Err(CadError::invalid_args(format!(
+            "{mode} does not support bbox or norm; omit the crop or render a cropped image, .pdf or .svg"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `split_frames` output directory path, format (`jpg|jpeg|pdf`), and crop rejection.
 /// Returns `Ok(true)` for PDF split frames and `Ok(false)` for JPEG split frames.
 pub fn validate_split_frames_out_and_format(
     out: &str,
@@ -1900,6 +1932,7 @@ pub fn validate_split_frames_out_and_format(
     if export_pdf {
         validate_split_frame_pdf_crop(has_crop)?;
     }
+    refuse_region(has_crop, "split_frames")?;
     Ok(export_pdf)
 }
 
@@ -1966,11 +1999,14 @@ impl<'a> RenderRequest<'a> {
         if self.source.is_some() {
             return Ok(RenderRoute::Source);
         }
+        let has_region = self.bbox.is_some() || self.norm.is_some();
         if self.preview {
+            refuse_region(has_region, "preview")?;
             return Ok(RenderRoute::Preview);
         }
         error_classify::validate_theme_typed(self.theme)?;
         if self.tiles {
+            refuse_region(has_region, "tiles")?;
             if let Some(fmt) = self.format {
                 let low = fmt.trim().to_ascii_lowercase();
                 if !matches!(low.as_str(), "png" | "jpg" | "jpeg" | "geojson") {
@@ -1982,6 +2018,7 @@ impl<'a> RenderRequest<'a> {
             return Ok(RenderRoute::Tiles);
         }
         if self.export_cad_dir.is_some() {
+            refuse_region(has_region, "export_cad_dir")?;
             error_classify::validate_cad_format_typed(self.cad_format)?;
             return Ok(RenderRoute::ExportCad);
         }
@@ -1989,7 +2026,7 @@ impl<'a> RenderRequest<'a> {
             let export_pdf = validate_split_frames_out_and_format(
                 self.out,
                 self.format,
-                self.bbox.is_some() || self.norm.is_some(),
+                has_region,
             )?;
             return Ok(RenderRoute::SplitFrames { export_pdf });
         }
@@ -1999,7 +2036,10 @@ impl<'a> RenderRequest<'a> {
             .map(|e| e.to_ascii_lowercase());
         validate_render_format_for_ext(ext.as_deref(), self.format)?;
         match ext.as_deref() {
-            Some("glb") => Ok(RenderRoute::Glb),
+            Some("glb") => {
+                refuse_region(has_region, ".glb output")?;
+                Ok(RenderRoute::Glb)
+            }
             Some("pdf") => Ok(RenderRoute::Pdf),
             Some("svg") => Ok(RenderRoute::Svg),
             _ => Ok(RenderRoute::Raster),
@@ -2050,8 +2090,11 @@ impl<'a> RasterRenderRequest<'a> {
             ));
         }
         error_classify::validate_theme_typed(self.theme)?;
+        let has_region = self.bbox.is_some() || self.norm.is_some();
         if self.split_frames && self.split_frames_pdf {
-            validate_split_frame_pdf_crop(self.bbox.is_some() || self.norm.is_some())?;
+            validate_split_frame_pdf_crop(has_region)?;
+        } else if self.split_frames {
+            refuse_region(has_region, "split_frames")?;
         } else if let Some((u0, v0, u1, v1)) = self.norm {
             error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         }
@@ -2332,6 +2375,9 @@ pub fn execute_tile_render(req: &TileRenderRequest<'_>) -> Result<TilePyramidOut
 // Query / MatchSymbol / Measure (Stats & Loops): shared validation & execution
 // ---------------------------------------------------------------------------
 
+const PROPERTIES_SCOPE: &str =
+    "`include_properties` needs the rows of one layout; it cannot be combined with counts, `source`, `like_bbox`, layout `all` or a directory";
+
 /// Shared query flag conflict contract enforced identically by CLI `query` and MCP `cad_query`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QueryFlagSpec<'a> {
@@ -2340,6 +2386,8 @@ pub struct QueryFlagSpec<'a> {
     pub has_like_bbox: bool,
     pub has_instances: bool,
     pub include_blocks: bool,
+    pub include_properties: bool,
+    pub all_layouts: bool,
     pub has_block: bool,
     pub count_only: bool,
     pub group_by: Option<&'a str>,
@@ -2382,6 +2430,11 @@ impl<'a> QueryFlagSpec<'a> {
             return Err(CadError::invalid_args(
                 "`include_blocks` requires `instances` (without `count_only` or `group_by`)",
             ));
+        }
+        if self.include_properties
+            && (aggregate || self.has_source || self.has_like_bbox || self.all_layouts || self.is_dir)
+        {
+            return Err(CadError::invalid_args(PROPERTIES_SCOPE));
         }
         if self.has_text
             && self.is_dir
@@ -2549,6 +2602,9 @@ pub struct MeasureRoomsRequest<'a> {
     pub bbox: Option<(f64, f64, f64, f64)>,
     pub include_vertices: bool,
     pub limit: usize,
+    /// Unit given for this call; without one, the unit in the context of `pack` applies.
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
 
@@ -2557,6 +2613,7 @@ pub struct MeasureRoomsRequest<'a> {
 pub fn execute_measure_rooms(
     req: &MeasureRoomsRequest<'_>,
 ) -> Result<crate::response_envelope::MeasureRoomsBody, CadError> {
+    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
     let cached = load_cad_doc_cached(req.file)?;
     let (active_layout, _, _) =
         resolve_measure_layout_with_reason(&cached.doc, req.layout, cached.layer_states())?;
@@ -2600,6 +2657,7 @@ pub fn execute_measure_rooms(
             selected: &layer_set,
             predecoded_tarch: None,
             pack: Some(req.pack),
+            units,
         },
     )
     .map_err(CadError::runtime)?;
@@ -2701,6 +2759,9 @@ pub struct MeasureSymbolsRequest<'a> {
     pub layers: &'a [String],
     pub bbox: Option<(f64, f64, f64, f64)>,
     pub limit: usize,
+    /// Unit given for this call; without one, the unit in the context of `pack` applies.
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
 
@@ -2709,6 +2770,7 @@ pub struct MeasureSymbolsRequest<'a> {
 pub fn execute_measure_symbols(
     req: &MeasureSymbolsRequest<'_>,
 ) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
+    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
     let cached = load_cad_doc_cached(req.file)?;
     let layer_states = crate::build_layer_states(&cached.doc);
     let (active_layout, _, _) =
@@ -2731,7 +2793,7 @@ pub fn execute_measure_symbols(
         grid_tables,
         req.layers,
         req.bbox,
-        Some(req.pack),
+        crate::symbol_takeoff::SymbolTakeoffContext { pack: Some(req.pack), units },
     )
     .map_err(CadError::runtime)?;
 
@@ -3541,6 +3603,24 @@ mod tests {
             ..Default::default()
         };
         assert!(blocks_without_inst.validate().is_err());
+
+        let properties = QueryFlagSpec {
+            include_properties: true,
+            ..Default::default()
+        };
+        assert!(properties.validate().is_ok());
+        assert!(QueryFlagSpec { has_instances: true, ..properties }.validate().is_ok());
+        assert!(QueryFlagSpec { has_text: true, ..properties }.validate().is_ok());
+        for conflict in [
+            QueryFlagSpec { count_only: true, ..properties },
+            QueryFlagSpec { group_by: Some("layer"), ..properties },
+            QueryFlagSpec { has_source: true, ..properties },
+            QueryFlagSpec { has_like_bbox: true, ..properties },
+            QueryFlagSpec { all_layouts: true, ..properties },
+            QueryFlagSpec { is_dir: true, has_text: true, ..properties },
+        ] {
+            assert!(conflict.validate().is_err(), "{conflict:?}");
+        }
 
         let dir_with_spatial = QueryFlagSpec {
             has_text: true,

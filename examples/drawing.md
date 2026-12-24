@@ -135,6 +135,18 @@ not editable targets.
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
 | `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
 
+To read the values a `set` changes, add `--include-properties` to `query`
+(MCP and Python: `include_properties`). Each row then has
+`"own": {"color": "ByLayer", "linetype": "ByLayer", "lineweight": 50}`: what the
+object named by `handle_hex` stores, while `aci` and `rgb` stay the resolved
+color. `set` takes `"ByLayer"`, `"ByBlock"`, ACI numbers, linetype names and
+standard lineweights back as they are. `own` can also hold values that `set` cannot
+write: an RGB color (`[r, g, b]`), a color book color (its RGB or ACI value, with the
+entry in `color_name`), the color `"None"`, and a lineweight that is not a standard
+one. Objects of an external reference have no `own`.
+`drawing_properties` lists the linetypes of the drawing and says whether it shows
+lineweights (`$LWDISPLAY`).
+
 For crossing lines use `picks` to select the two **retained** sides in input
 order. Without picks the intersection must be at or beyond both segments'
 endpoints. A connector takes its properties from the first line; both must
@@ -432,6 +444,23 @@ Use `query --layout Model --no-rotate --json` for primitive handles or `--instan
 | delete | none | Remove the selected entity and its draw order entry from the new file |
 
 The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Use the output snapshot for further edits. Dimensions and viewport entities are excluded from these transforms.
+
+An edit can add dimension styles before its operations run. Give the same `dimension_styles` list as for a new drawing. Sizes are drawing sizes (`DIMSCALE` is 1); all other settings come from the drawing's `Standard` style. A name that already exists is refused.
+
+```json
+{"snapshot_version": "...",
+ "dimension_styles": [{"name": "Plan", "text_height": 2.5, "decimals": 0}],
+ "operations": [{"op": "add", "type": "dimension", "layer": "0", "axis": "x",
+                 "from": [0,0], "to": [5000,0], "offset": 1000, "style": "Plan"}]}
+```
+
+An edit can add linetypes before its operations run. Give the same `linetypes` list as for a new drawing: dashes are positive, gaps negative and dots 0, in drawing units. A name that the drawing already has keeps its pattern, so the same request can be sent twice.
+
+```json
+{"snapshot_version": "...",
+ "linetypes": [{"name": "HIDDEN", "pattern": [6, -3]}],
+ "operations": [{"op": "set", "handle_hex": "38", "linetype": "HIDDEN"}]}
+```
 
 ## Draw a detail sheet
 

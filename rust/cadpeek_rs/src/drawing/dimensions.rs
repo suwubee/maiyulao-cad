@@ -363,7 +363,7 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
     let Some(style) = doc.dim_styles.get(&base.style_name) else {
         return parts;
     };
-    let size = style.dimasz * style.dimscale;
+    let size = style.dimasz * dimension_scale(style);
     let tick = style.dimtsz * style.dimscale;
     let head = |tip: Vector3, toward: Vector3| {
         let u = (toward - tip).normalize() * size;
@@ -446,6 +446,17 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
     parts
 }
 
+/// Add the new dimension styles of an edit.
+pub(super) fn add_styles(
+    doc: &mut CadDocument,
+    new: Vec<super::schema::Style>,
+) -> Result<(), crate::CadError> {
+    if new.len() > 128 {
+        return Err(crate::CadError::invalid_args("maximum 128 dimension styles"));
+    }
+    styles(doc, new).map_err(crate::CadError::invalid_args)
+}
+
 pub(super) fn styles(
     doc: &mut CadDocument,
     styles: Vec<super::schema::Style>,
@@ -465,6 +476,9 @@ pub(super) fn styles(
             .clone();
         style.handle = doc.allocate_handle();
         style.name = s.name;
+        // The sizes given are drawing sizes, whatever scale Standard has.
+        style.dimscale = 1.;
+        style.annotative = false;
         let h = positive(s.text_height, "text_height")?;
         style.dimtxt = h;
         style.dimasz = positive(s.arrow_size.unwrap_or(h * 0.7), "arrow_size")?;
@@ -867,4 +881,21 @@ mod tests {
         );
         assert_near(text_middle(&doc, h, 250.0), [70.0, 80.0], "given point");
     }
+    #[test]
+    fn dimension_scale_matches_native_zero_and_nonfinite_defaults() {
+        let mut style = CadDocument::new().dim_styles.get("Standard").unwrap().clone();
+        for (raw, expected) in [
+            (0.0, 1.0),
+            (-0.0, 1.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, 1.0),
+            (-2.5, 2.5),
+            (2.5, 2.5),
+        ] {
+            style.dimscale = raw;
+            assert_eq!(dimension_scale(&style), expected, "DIMSCALE {raw:?}");
+        }
+    }
+
 }
