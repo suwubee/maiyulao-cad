@@ -1,0 +1,29 @@
+name: Mirror tests without the anchor and width corrections
+on:
+  push:
+    branches: ["check/**"]
+permissions:
+  contents: read
+jobs:
+  library-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        without: [anchor, width]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Take one correction out and run the new tests
+        run: |
+          f=rust/cadpeek_rs/src/drawing/derive/construction.rs
+          if [ "${{ matrix.without }}" = anchor ]; then
+            sed -i '/^        keep_left_anchor(source, &mut image, &transform);$/d' "$f"
+          else
+            sed -i 's/^            text_width: text_width(source, &ctx),$/            text_width: None,/' "$f"
+          fi
+          git diff --stat --exit-code && exit 1
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli --test cli_mirror_text
