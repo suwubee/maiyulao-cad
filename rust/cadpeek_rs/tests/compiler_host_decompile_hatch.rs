@@ -58,22 +58,25 @@ fn eval(ws: &Path, script: &str) -> Value {
     out["result"].clone()
 }
 
-/// Role and area of every boundary loop, hatch by hatch.
-fn loops(file: &Path) -> Vec<Vec<(String, f64)>> {
+/// Role and area of every boundary loop, hatch by hatch. Sorted, because `query` lists the
+/// hatches by position.
+fn loops(file: &Path) -> Value {
     let args = ["query", path_str(file), "--layout", "Model", "--no-rotate", "--type", "HATCH"];
     let out = hermetic_cmd().args(args).args(["--include-points", "--json"]).output().expect("query");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let found: Value = serde_json::from_slice(&out.stdout).expect("JSON");
-    let of_hatch = |row: &Value| {
-        let loops = row["hatch"]["boundary_loops"].as_array().expect("loops").iter();
-        loops
-            .map(|l| {
-                let role = l["role"].as_str().expect("role").to_owned();
-                (role, l["area"].as_f64().expect("area").round())
-            })
-            .collect()
+    let describe = |l: &Value| {
+        format!("{} {:.0}", l["role"].as_str().expect("role"), l["area"].as_f64().expect("area"))
     };
-    found["entities"].as_array().expect("entities").iter().map(of_hatch).collect()
+    let mut hatches: Vec<Vec<String>> = found["entities"]
+        .as_array()
+        .expect("entities")
+        .iter()
+        .map(|row| row["hatch"]["boundary_loops"].as_array().expect("loops"))
+        .map(|loops| loops.iter().map(describe).collect())
+        .collect();
+    hatches.sort();
+    json!(hatches)
 }
 
 #[test]
@@ -98,9 +101,13 @@ fn hatches_with_separate_areas_and_islands_are_drawn_again() {
     assert_eq!(saved, true);
 
     let before = loops(&source);
-    assert_eq!(before.len(), 4);
-    assert_eq!(before[0][1], ("disjoint".to_owned(), 2500.0));
-    assert_eq!(before[1][2], ("island".to_owned(), 900.0));
+    let expected = json!([
+        ["outer 10000", "disjoint 2500"],
+        ["outer 10000", "hole 3600"],
+        ["outer 10000", "hole 3600", "island 900"],
+        ["outer 1600", "disjoint 1250"],
+    ]);
+    assert_eq!(before, expected);
     assert_eq!(loops(&ws.path().join("again.dxf")), before);
 
     // A hole inside its outline keeps the shorter form.
