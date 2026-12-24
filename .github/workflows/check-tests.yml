@@ -1,0 +1,22 @@
+name: New tests without the fix
+on:
+  push:
+    branches: ["check/**"]
+permissions:
+  contents: read
+jobs:
+  tests-on-main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Run the new tests on main
+        run: |
+          git worktree add /tmp/base dc0e385
+          cp rust/cadpeek_rs/tests/cli_edit_bylayer.rs /tmp/base/rust/cadpeek_rs/tests/
+          cd /tmp/base/rust/cadpeek_rs
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli --test cli_edit_bylayer
