@@ -1,11 +1,11 @@
-name: Room unit tests, with and without the fix
+name: Room values, with and without the fix
 on:
   push:
     branches: ["check/rooms-unit-scale"]
 permissions:
   contents: read
 jobs:
-  tests:
+  values:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -20,18 +20,11 @@ jobs:
           fetch-depth: 0
       - name: Put the source of main back under the new tests
         if: matrix.source == 'main'
-        run: |
-          git checkout -q 76beceed -- rust/cadpeek_rs/src rust/crates
-          git status --short
+        run: git checkout -q 76beceed -- rust/cadpeek_rs/src rust/crates
       - uses: dtolnay/rust-toolchain@1.98.0
-      - uses: taiki-e/install-action@cargo-nextest
-      - name: New tests
+      - name: Print the values
         run: |
           cd rust/cadpeek_rs
-          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli \
-            --test command_dispatch_parity
-      - name: The rest of the crate
-        if: matrix.source == 'fixed'
-        run: |
-          cd rust/cadpeek_rs
-          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli
+          cargo test --locked -p maiyulao-cad --no-default-features --features cli \
+            --test command_dispatch_parity -- --exact print_rooms_for_the_table --nocapture | tee values.txt
+          grep '^TABLE' values.txt >> "$GITHUB_STEP_SUMMARY"

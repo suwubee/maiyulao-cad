@@ -862,3 +862,24 @@ fn measure_symbols_uses_the_given_unit_and_scale() {
         }
     }
 }
+
+#[test]
+fn print_rooms_for_the_table() {
+    let tmp = hermetic_tempdir();
+    for (name, insunits, k, unit, scale) in [
+        ("unitless.dxf", 0, 1000.0, Some("mm"), None),
+        ("metres.dxf", 4, 1.0, Some("m"), None),
+        ("detail.dxf", 4, 50.0, Some("mm"), Some(20.0)),
+    ] {
+        let file = tmp.path().join(name);
+        write_room_fixture(&file, insunits, k);
+        let [cli, mcp] = measure_with_units(&file, "rooms", unit, scale);
+        for (tag, body) in [("cli", cli), ("mcp", mcp)] {
+            println!(
+                "TABLE {tag} {name} {unit:?} {scale:?} rooms={} area_m2={} unit_to_mm={} doors={}",
+                body["rooms_count"], body["rooms_total_area_m2"],
+                body["rooms_meta"]["unit_to_mm"], body["door_openings"],
+            );
+        }
+    }
+}
