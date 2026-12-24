@@ -41,6 +41,10 @@ and do not change this tool's render preview. You can also add a point in an
 edit operation with `{"op":"add","type":"point","at":[12.5,-3.25]}`, which
 keeps the existing drawing's point display settings.
 
+`start`/`end` are accepted for `from`/`to` in `line`, `rect` and `dimension`, and
+`text` for `value` in `text`, `mtext` and `multileader`. The same aliases work in
+`add` and `set` edit operations. Use one spelling per field; giving both is an error.
+
 ## MCP and Python
 
 Call `cad_annotate` with these arguments to draw a 4 × 3 m outline with a width dimension.
@@ -124,8 +128,8 @@ not editable targets.
 | `break` | Project `at` (alias `from`) and optional `to` onto the curve. One interior point splits an open path; two interior points remove a gap. Closed curves require two points and remove the forward interval. |
 | `fillet` | Two LINE `refs` or `handles`, `radius` in model units. A positive radius inserts a native tangent ARC. Zero trims/extends to a sharp corner, retaining both handles. |
 | `chamfer` | Two LINE `refs` or `handles`, positive setbacks `distance` and optional `distance2` (defaults to the first). Creates a LINE. |
-| `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. |
-| `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. |
+| `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT and static INSERT. Text stays readable unless `MIRRTEXT` is 1 in the drawing. |
+| `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. Same types as `mirror`. |
 | `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
@@ -418,7 +422,7 @@ Use `query --layout Model --no-rotate --json` for primitive handles or `--instan
 | copy | delta | Keep the source and return new_handle_hex |
 | rotate | center, angle_deg | Rotate counterclockwise about center |
 | scale | center, factor | Uniform positive scale about center |
-| delete | none | Remove the selected entity from the new file |
+| delete | none | Remove the selected entity and its draw order entry from the new file |
 
 The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Use the output snapshot for further edits. Dimensions and viewport entities are excluded from these transforms.
 
