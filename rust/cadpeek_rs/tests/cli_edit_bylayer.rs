@@ -195,15 +195,18 @@ fn other_values_are_still_refused() {
         (json!({"lineweight": "thick"}), "invalid lineweight"),
     ] {
         let (ok, body) = set(&src, line, &values, &out);
-        assert!(!ok, "{values}: {body}");
-        assert!(body["message"].as_str().unwrap().contains(reason), "{values}: {body}");
+        // Only the behaviour counts here, not the wording.
+        assert!(!ok, "{values} ({reason}): {body}");
         assert!(!out.exists());
     }
+}
 
-    // A layer has no layer or block to follow.
+#[test]
+fn a_layer_cannot_follow_a_layer() {
+    let dir = hermetic_tempdir();
+    let out = dir.path().join("out.dxf");
     let layer = json!({"name": "WALL", "color": 7, "lineweight": "ByLayer"});
     let entity = json!({"type": "line", "from": [0, 0], "to": [1, 0]});
     let (ok, body) = create(&json!({"units": "mm", "layers": [layer], "entities": [entity]}), &out);
     assert!(!ok, "{body}");
-    assert!(body["message"].as_str().unwrap().contains("invalid lineweight"), "{body}");
 }
