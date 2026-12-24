@@ -464,8 +464,7 @@ impl CadCompilerHost {
             "query" => {
                 let raw = req_arg_str(args, 0, "query(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_query_in_process(&p, args.get(1).and_then(Value::as_object))
-                    .map(HostReturn::Json)
+                query_file(&p, args.get(1).and_then(Value::as_object)).map(HostReturn::Json)
             }
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
@@ -697,6 +696,7 @@ impl CadCompilerHost {
             if ir.cached_entities.is_empty() && !ir.nodes.is_empty() {
                 ir.evaluate_all().map_err(format_coach_ir_error)?;
             }
+            ir.refresh().map_err(format_coach_ir_error)?;
             let spec = ir.flatten_draw_spec_checked().map_err(format_coach_ir_error)?;
             self.update_ir_entity_accounting(handle_id)?;
             return crate::drawing::create(&spec, &out_path);
@@ -711,6 +711,7 @@ impl CadCompilerHost {
         if matches!(
             method,
             "addNode" | "removeNode" | "evaluate" | "patchParams" | "patchNode"
+                | "inspect" | "toJSON" | "flatten"
         ) {
             self.update_ir_entity_accounting(handle_id)?;
         }
@@ -723,6 +724,9 @@ fn dispatch_ir_mutation(
     method: &str,
     args: &[Value],
 ) -> Result<Value, String> {
+    if matches!(method, "inspect" | "toJSON" | "flatten") {
+        ir.refresh().map_err(format_coach_ir_error)?;
+    }
     match method {
         "param" => {
             let name = req_arg_str(args, 0, "ir.param(name, value)")?;
@@ -733,15 +737,13 @@ fn dispatch_ir_mutation(
                 .ok_or_else(|| {
                     format!("InvalidArgs: ir.param('{name}', value) requires a finite number")
                 })?;
-            ir.params.insert(name.to_owned(), val);
+            ir.set_params(BTreeMap::from([(name.to_owned(), val)]));
             Ok(json!({ "ok": true, "name": name, "value": val }))
         }
         "setParams" => {
             let updates = parse_f64_param_map(args.first(), "ir.setParams(obj)")?;
             let count = updates.len();
-            for (k, v) in updates {
-                ir.params.insert(k, v);
-            }
+            ir.set_params(updates);
             Ok(json!({ "ok": true, "count": count }))
         }
         "addNode" => {
@@ -1181,6 +1183,12 @@ pub(super) fn call_inspect_in_process(
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 
+/// `cad.query(path, opts)`: the rows and what is added to them come from one version of the file.
+fn query_file(path: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
+    let layout = opts.and_then(|o| o.get("layout")).and_then(Value::as_str).unwrap_or("auto");
+    crate::with_request_layout_snapshot(path, layout, || call_query_in_process(path, opts))
+}
+
 pub(super) fn call_query_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
@@ -1216,6 +1224,10 @@ pub(super) fn call_query_in_process(
         .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_properties = opts
+        .and_then(|o| o.get("include_properties"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let instances = opts
         .and_then(|o| o.get("instances"))
         .and_then(Value::as_bool)
@@ -1243,11 +1255,13 @@ pub(super) fn call_query_in_process(
         has_like_bbox: false,
         has_instances: instances,
         include_blocks: false,
+        include_properties,
+        all_layouts: layout.eq_ignore_ascii_case("all"),
         has_block: block.is_some(),
         count_only,
         group_by: raw_group,
         offset,
-        is_dir: false,
+        is_dir: Path::new(path).is_dir(),
         has_spatial_filter: bbox.is_some(),
         has_layer_filter: !layers.is_empty(),
         has_type_filter: !etypes.is_empty(),
@@ -1284,7 +1298,8 @@ pub(super) fn call_query_in_process(
         &filter,
         crate::scene_ir::PageCursor::new(offset, limit),
         instances,
-    )?;
+    )?
+    .with_properties(path, layout, include_properties)?;
     if instances {
         let out = page.instances()?;
         serde_json::to_value(out).map_err(|e| e.to_string())
