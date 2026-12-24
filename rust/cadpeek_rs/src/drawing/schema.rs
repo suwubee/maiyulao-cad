@@ -72,6 +72,7 @@ pub(super) struct Block {
     pub(super) name: String,
     #[serde(default)]
     pub(super) base_point: Option<Point>,
+    #[serde(deserialize_with = "super::field_aliases::items")]
     pub(super) entities: Vec<Item>,
 }
 
@@ -79,7 +80,7 @@ pub(super) struct Block {
 pub(super) struct Item {
     pub(super) layer: Option<String>,
     pub lineweight: Option<super::properties::Weight>,
-    pub color: Option<u8>,
+    pub color: Option<super::properties::EntityColor>,
     pub linetype: Option<String>,
     #[serde(flatten)]
     pub(super) shape: Shape,
