@@ -1869,7 +1869,17 @@ pub struct RenderRequest<'a> {
     pub ctx: ContextOpts<'a>,
 }
 
-/// Validate `split_frames` output directory path, format (`jpg|jpeg|pdf`), and PDF crop rejection.
+/// Refuse a region in a mode that does not draw one, instead of ignoring it.
+fn refuse_region(has_region: bool, mode: &str) -> Result<(), CadError> {
+    if has_region {
+        return Err(CadError::invalid_args(format!(
+            "{mode} does not support bbox or norm; omit the crop or render a cropped image, .pdf or .svg"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `split_frames` output directory path, format (`jpg|jpeg|pdf`), and crop rejection.
 /// Returns `Ok(true)` for PDF split frames and `Ok(false)` for JPEG split frames.
 pub fn validate_split_frames_out_and_format(
     out: &str,
@@ -1900,6 +1910,7 @@ pub fn validate_split_frames_out_and_format(
     if export_pdf {
         validate_split_frame_pdf_crop(has_crop)?;
     }
+    refuse_region(has_crop, "split_frames")?;
     Ok(export_pdf)
 }
 
@@ -1966,11 +1977,14 @@ impl<'a> RenderRequest<'a> {
         if self.source.is_some() {
             return Ok(RenderRoute::Source);
         }
+        let has_region = self.bbox.is_some() || self.norm.is_some();
         if self.preview {
+            refuse_region(has_region, "preview")?;
             return Ok(RenderRoute::Preview);
         }
         error_classify::validate_theme_typed(self.theme)?;
         if self.tiles {
+            refuse_region(has_region, "tiles")?;
             if let Some(fmt) = self.format {
                 let low = fmt.trim().to_ascii_lowercase();
                 if !matches!(low.as_str(), "png" | "jpg" | "jpeg" | "geojson") {
@@ -1982,6 +1996,7 @@ impl<'a> RenderRequest<'a> {
             return Ok(RenderRoute::Tiles);
         }
         if self.export_cad_dir.is_some() {
+            refuse_region(has_region, "export_cad_dir")?;
             error_classify::validate_cad_format_typed(self.cad_format)?;
             return Ok(RenderRoute::ExportCad);
         }
@@ -1989,7 +2004,7 @@ impl<'a> RenderRequest<'a> {
             let export_pdf = validate_split_frames_out_and_format(
                 self.out,
                 self.format,
-                self.bbox.is_some() || self.norm.is_some(),
+                has_region,
             )?;
             return Ok(RenderRoute::SplitFrames { export_pdf });
         }
@@ -1999,7 +2014,10 @@ impl<'a> RenderRequest<'a> {
             .map(|e| e.to_ascii_lowercase());
         validate_render_format_for_ext(ext.as_deref(), self.format)?;
         match ext.as_deref() {
-            Some("glb") => Ok(RenderRoute::Glb),
+            Some("glb") => {
+                refuse_region(has_region, ".glb output")?;
+                Ok(RenderRoute::Glb)
+            }
             Some("pdf") => Ok(RenderRoute::Pdf),
             Some("svg") => Ok(RenderRoute::Svg),
             _ => Ok(RenderRoute::Raster),
@@ -2050,8 +2068,11 @@ impl<'a> RasterRenderRequest<'a> {
             ));
         }
         error_classify::validate_theme_typed(self.theme)?;
+        let has_region = self.bbox.is_some() || self.norm.is_some();
         if self.split_frames && self.split_frames_pdf {
-            validate_split_frame_pdf_crop(self.bbox.is_some() || self.norm.is_some())?;
+            validate_split_frame_pdf_crop(has_region)?;
+        } else if self.split_frames {
+            refuse_region(has_region, "split_frames")?;
         } else if let Some((u0, v0, u1, v1)) = self.norm {
             error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         }
@@ -2549,6 +2570,9 @@ pub struct MeasureRoomsRequest<'a> {
     pub bbox: Option<(f64, f64, f64, f64)>,
     pub include_vertices: bool,
     pub limit: usize,
+    /// Unit given for this call; without one, the unit in the context of `pack` applies.
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
 
@@ -2557,6 +2581,7 @@ pub struct MeasureRoomsRequest<'a> {
 pub fn execute_measure_rooms(
     req: &MeasureRoomsRequest<'_>,
 ) -> Result<crate::response_envelope::MeasureRoomsBody, CadError> {
+    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
     let cached = load_cad_doc_cached(req.file)?;
     let (active_layout, _, _) =
         resolve_measure_layout_with_reason(&cached.doc, req.layout, cached.layer_states())?;
@@ -2600,6 +2625,7 @@ pub fn execute_measure_rooms(
             selected: &layer_set,
             predecoded_tarch: None,
             pack: Some(req.pack),
+            units,
         },
     )
     .map_err(CadError::runtime)?;
@@ -2701,6 +2727,9 @@ pub struct MeasureSymbolsRequest<'a> {
     pub layers: &'a [String],
     pub bbox: Option<(f64, f64, f64, f64)>,
     pub limit: usize,
+    /// Unit given for this call; without one, the unit in the context of `pack` applies.
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
 
@@ -2709,6 +2738,7 @@ pub struct MeasureSymbolsRequest<'a> {
 pub fn execute_measure_symbols(
     req: &MeasureSymbolsRequest<'_>,
 ) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
+    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
     let cached = load_cad_doc_cached(req.file)?;
     let layer_states = crate::build_layer_states(&cached.doc);
     let (active_layout, _, _) =
@@ -2731,7 +2761,7 @@ pub fn execute_measure_symbols(
         grid_tables,
         req.layers,
         req.bbox,
-        Some(req.pack),
+        crate::symbol_takeoff::SymbolTakeoffContext { pack: Some(req.pack), units },
     )
     .map_err(CadError::runtime)?;
 
