@@ -1,0 +1,18 @@
+name: The tests of 456 on another version
+on:
+  push:
+    branches: ["check/pr463"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Run the tests
+        run: |
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli --test cli_edit_bylayer
