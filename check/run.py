@@ -22,7 +22,8 @@ for f in sorted(folder.glob("*.dwg")):
         same = diff = missing = 0
         if res["good"]:
             source = {r.get("handle_hex", "").upper(): areas(r) for r in loops(t, "in.dwg") if not r.get("block_path")}
-            for h, row in zip(res["good"], loops(t, "all.dxf")):
+            for h, i in zip(res["good"], res["index"]):
+                row = (loops(t, "one_%d.dxf" % i) or [{}])[0]
                 a, b = source.get(h.upper()), areas(row)
                 if not a: missing += 1
                 elif [x[0] for x in a] == [x[0] for x in b] and all(abs(x[1] - y[1]) <= 1e-6 * max(1, abs(x[1])) for x, y in zip(a, b)): same += 1

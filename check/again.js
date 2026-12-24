@@ -3,7 +3,7 @@ const doc = cad.open("in.dwg", { layout: "Model", auto_rotate: false });
 const c = doc.decompile({ include_hidden: true });
 const lines = c.code.split("\n").filter((l) => l.startsWith("d.hatch("));
 const handles = c.entities.filter((e) => e.type === "hatch").map((e) => e.handle);
-const errors = {}, good = [];
+const errors = {}, good = [], index = [];
 let as_edges = 0;
 const all = new cad.Drawing({ units: "mm" });
 lines.forEach((line, i) => {
@@ -16,10 +16,11 @@ lines.forEach((line, i) => {
     one.save("one_" + i + ".dxf");
     all.hatch(boundary, options);
     good.push(handles[i]);
+    index.push(i);
   } catch (e) {
     const why = String(e.message || e).slice(0, 100);
     errors[why] = (errors[why] || 0) + 1;
   }
 });
 if (good.length) all.save("all.dxf");
-return { hatches: lines.length, as_edges, good, errors, loss: c.loss_report };
+return { hatches: lines.length, as_edges, good, index, errors, loss: c.loss_report };
