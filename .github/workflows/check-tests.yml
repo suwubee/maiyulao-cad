@@ -1,0 +1,19 @@
+name: Which row disappears after an edit
+on:
+  push:
+    branches: ["check/mirror-row"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Build
+        run: |
+          cd rust/cadpeek_rs
+          cargo build --locked -p maiyulao-cad --no-default-features --features cli
+      - name: Compare the rows before and after
+        run: python3 ci-check/rows.py "$(find rust -path '*debug/maiyulao-cad' -type f | head -1)"
