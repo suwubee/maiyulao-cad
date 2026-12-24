@@ -1,0 +1,60 @@
+name: Hidden texts and Windows installer, with and without the fixes
+on:
+  push:
+    branches: ["check/batch-five"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [fixed, main]
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Put the source of main back under the new tests
+        if: matrix.source == 'main'
+        run: git checkout -q 4a39fcaa -- rust/cadpeek_rs/src rust/crates
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Run the new test
+        run: |
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli \
+            -E 'test(loops_and_audit_ignore_text_covered_by_a_wipeout)'
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [fixed, main]
+        shell: [pwsh, powershell]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Use the installer of main
+        if: matrix.source == 'main'
+        shell: bash
+        run: git checkout -q 4a39fcaa -- install.ps1
+      - name: Install into a relative folder and read the user PATH
+        shell: pwsh
+        env:
+          MAIYULAO_CAD_VERSION: v12.2.0
+          MAIYULAO_CAD_INSTALL_DIR: tools\cad
+        run: |
+          foreach ($Run in 1, 2) {
+            & ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File install.ps1
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          $Entries = @([Environment]::GetEnvironmentVariable("Path", "User") -split ";" | Where-Object { $_ -like "*tools\cad" })
+          Write-Host "PATH entries: $($Entries -join ' | ')"
+          $Wanted = Join-Path (Get-Location) "tools\cad"
+          if ($Entries.Count -ne 1 -or $Entries[0] -ne $Wanted) { throw "expected one entry $Wanted" }
