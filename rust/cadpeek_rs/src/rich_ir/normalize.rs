@@ -5563,6 +5563,17 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
     normalize_layout(doc, parent_path, prepared, opts, layout_font, false)
 }
 
+/// The same scene, which also knows the block instance of each primitive.
+pub(crate) fn build_rich_scene_ir_prepared_with_origins<'a>(
+    doc: &'a CadDocument,
+    parent_path: &'a Path,
+    prepared: &'a PreparedLayout<'a>,
+    opts: &RichBuildOptions,
+    layout_font: Option<&'a crate::lazy_font::LazyFont>,
+) -> RichSceneIR {
+    normalize_layout(doc, parent_path, prepared, opts, layout_font, true)
+}
+
 fn normalize_layout<'a>(
     doc: &'a CadDocument,
     parent_path: &'a Path,

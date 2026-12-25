@@ -17,8 +17,8 @@ use crate::render::{
     LinetypeScaleCtx, MissingGlyphsReport, PaletteLut, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
-    RichPrimitive, RichSceneIR, StyleEntry,
+    build_rich_scene_ir_prepared_with_origins, ClipRegion, PreparedLayout, RichBuildOptions,
+    RichFillRule, RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
     build_layer_states, collect_layouts, entity_blocks_container, entity_is_visible, layout_entities,
@@ -43,13 +43,16 @@ use krilla::Document;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+mod block_parts;
 mod layers;
 mod page_points;
 mod plot;
 mod publication;
+use block_parts::BlockParts;
 use layers::Layers;
 use plot::Plot;
 
@@ -279,6 +282,7 @@ struct PdfEmitter<'a, 'b> {
     /// promote symbols occurring >= 3 times into a shared `krilla::Graphic`).
     graphic_freq: HashMap<PdfGraphicKey, usize>,
     graphic_cache: HashMap<PdfGraphicKey, Graphic>,
+    parts: BlockParts,
     drawn: usize,
     text_drawn: usize,
     layers: &'b mut Layers,
@@ -424,6 +428,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             clip_paths,
             graphic_freq,
             graphic_cache: HashMap::new(),
+            // The bounds of a form are only corrected together with the layers.
+            parts: if layers.enabled() { BlockParts::find(ir, &vp) } else { BlockParts::default() },
             drawn: 0,
             text_drawn: 0,
             layers,
@@ -961,12 +967,19 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
-    fn emit_all(&mut self) {
+    fn emit_all(&mut self, shapes: Range<usize>) {
         let bg_rgb = match self.lut.theme {
             ThemeMode::Dark => (20, 24, 30),
             ThemeMode::Light | ThemeMode::Bw => (255, 255, 255),
         };
-        for prim in &self.ir.primitives {
+        let mut next = shapes.start;
+        while next < shapes.end {
+            if let Some(end) = self.draw_block_part(next) {
+                next = end;
+                continue;
+            }
+            let prim = &self.ir.primitives[next];
+            next += 1;
             let Some(style) = self.ir.styles.get(prim.style_id()) else {
                 continue;
             };
@@ -1512,7 +1525,7 @@ fn render_prepared_into_pdf_doc(
         skip_acis_wireframe: false,
         shaded_3d_handles: None,
     };
-    let ir = build_rich_scene_ir_prepared_with_font(
+    let ir = build_rich_scene_ir_prepared_with_origins(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
     ir.check_text_layout()?;
@@ -1581,7 +1594,7 @@ fn render_prepared_into_pdf_doc(
             layers,
             plot,
         );
-        emitter.emit_all();
+        emitter.emit_all(0..ir.primitives.len());
 
         for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
             let (px0, py0) = emitter.vp.world_to_pt(rx0, ry0);
