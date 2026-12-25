@@ -1,0 +1,38 @@
+name: PDF size, repeated blocks written once
+on:
+  push:
+    branches: ["check/pdf-block-reuse"]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - id: exe
+        uses: actions/cache@v4
+        with:
+          path: exe
+          key: cad-exe-${{ hashFiles('rust/**') }}
+      - name: Build
+        if: steps.exe.outputs.cache-hit != 'true'
+        run: |
+          (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | grep -E "^error|^ *-->|Finished" -A6 | tail -60)
+          mkdir -p exe && cp "$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)" exe/
+      - name: Measure
+        run: |
+          sudo apt-get install -y -qq poppler-utils >/dev/null 2>&1
+          pip install -q pikepdf numpy ezdxf 2>&1 | tail -1
+          mkdir -p drawings && python3 check/plan.py drawings
+          F=tests/fixtures/public_dwgs
+          echo "=== start"
+          SAMPLE=1 python3 check/measure.py "$PWD/exe/maiyulao-cad" out \
+            drawings/garden_upright.dxf drawings/garden_turned.dxf drawings/garden_turned_scaled.dxf \
+            "$F/canteen.dwg" "$F/xref_office/new-office-layout-with-xref.dwg" "$F/xref_office/new-office-layout-with-xref.dwg@all" \
+            "$F/architectural_example-imperial.dwg" "$F/mechanical_example-imperial.dwg" "$F/blocks_and_tables_-_metric.dwg" \
+            "$F/blocks_and_tables_-_metric.dwg@all" "$F/sample_AC1015.dwg" "$F/xref_office/Landscaping_REV1.dwg" "$F/map-of-uae.dwg" 2>&1
+          echo "=== end"

@@ -963,11 +963,15 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             ThemeMode::Dark => (20, 24, 30),
             ThemeMode::Light | ThemeMode::Bw => (255, 255, 255),
         };
-        for prim in &self.ir.primitives {
+        let mark = std::env::var_os("CAD_PDF_MARK").is_some();
+        for (index, prim) in self.ir.primitives.iter().enumerate() {
             let Some(style) = self.ir.styles.get(prim.style_id()) else {
                 continue;
             };
-            if self.layers.enabled() {
+            if mark {
+                let (id, name) = self.ir.origin_of(index);
+                self.switch_ocg_layer(&format!("{}|{id}|{name}", style.layer_name));
+            } else if self.layers.enabled() {
                 self.switch_ocg_layer(&style.layer_name);
             }
             let pen = self.pens.as_ref().map(|v| v[prim.style_id().0 as usize]);
@@ -1521,9 +1525,13 @@ fn render_prepared_into_pdf_doc(
         skip_acis_wireframe: false,
         shaded_3d_handles: None,
     };
-    let ir = build_rich_scene_ir_prepared_with_font(
-        doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
-    );
+    let ir = if std::env::var_os("CAD_PDF_MARK").is_some() {
+        crate::rich_ir::build_rich_scene_ir_prepared(doc, parent_path, prepared, &opts)
+    } else {
+        build_rich_scene_ir_prepared_with_font(
+            doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
+        )
+    };
     ir.check_text_layout()?;
     let shx_reg = crate::shx_font::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),

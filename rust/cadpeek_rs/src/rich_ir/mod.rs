@@ -634,6 +634,16 @@ pub struct RichSceneIR {
 }
 
 impl RichSceneIR {
+    /// Measuring only: number and name path of the block instance that a primitive comes from.
+    pub(crate) fn origin_of(&self, index: usize) -> (usize, String) {
+        let r = &self.origins.ranges;
+        let at = r.partition_point(|x| x.0.end <= index);
+        match r.get(at) {
+            Some(x) if x.0.contains(&index) && x.2 != 0 => (x.2, self.origins.path(x.2).0.join("/")),
+            _ => (0, String::new()),
+        }
+    }
+
     /// Never publish a partial drawing after a single MTEXT exceeded the layout budget.
     pub(crate) fn check_text_layout(&self) -> Result<(), String> {
         if self.unsupported_kinds.contains(&"MTEXT_RUN_LIMIT") {
