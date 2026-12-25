@@ -1,0 +1,61 @@
+name: PDF with repeated blocks once, compared with before
+on:
+  push:
+    branches: ["check/pdf-blocks-once"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Build both
+        run: |
+          mkdir -p exe
+          F=rust/cadpeek_rs/src/pdf_export/block_parts.rs
+          sed -i 's/points >= MIN_POINTS/points >= least_points()/' $F
+          printf '\nfn least_points() -> usize {\n    std::env::var("CAD_MIN_POINTS").ok().and_then(|v| v.parse().ok()).unwrap_or(MIN_POINTS)\n}\n' >> $F
+          build() { (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | grep -E "^error|^warning: unused|^ *-->|Finished" -A8 | tail -80); cp "$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)" "exe/$1"; }
+          build after
+          git checkout -q -- rust
+          git checkout -q 4ec4c0d9d92ad893feb2b0ca3aa9c0670df1699f -- rust/cadpeek_rs/src
+          rm $F
+          build before
+      - name: Compare
+        run: |
+          sudo apt-get install -y -qq poppler-utils >/dev/null 2>&1
+          pip install -q pikepdf numpy ezdxf pymupdf 2>&1 | tail -1
+          mkdir -p drawings && python3 check/plan.py drawings
+          echo "=== start"
+          python3 check/compare.py "$PWD/exe/before" "$PWD/exe/after" out drawings/*.dxf $(find tests/fixtures -name '*.dwg' -o -name '*.dxf' | sort) 2>&1
+          echo "=== end"
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@nextest
+      - name: The tests with the change, and with parts of it broken
+        run: |
+          cd rust/cadpeek_rs
+          F=src/pdf_export/block_parts.rs
+          cp $F /tmp/keep.rs
+          run() { echo "--- $1"; cargo nextest run --locked --cargo-profile ci --no-default-features --features cli --no-fail-fast --lib -E 'test(pdf_export)' 2>&1 | grep -E "PASS|FAIL|Summary|^error|^warning|panicked|-->" -A3 | tail -70 || true; }
+          broken() { cmp -s $F /tmp/keep.rs && echo "NOT CHANGED: $1"; run "$1"; cp /tmp/keep.rs $F; }
+          echo "=== start"
+          run change
+          sed -i 's/if vp.to_scale {/if false {/' $F; broken "forms in a plot to scale"
+          sed -i 's/&& (a.style_id() == b.style_id() || layer(a) == layer(b))//' $F; broken "one part for all layers"
+          sed -i 's/Transform::from_row(a, b, c, d, e, f)/Transform::from_row(a, c, b, d, e, f)/' $F; broken "turned the wrong way"
+          cp src/pdf_export/layers.rs /tmp/layers.rs
+          sed -i 's/super::block_parts::leave_room(&mut pdf);//' src/pdf_export/layers.rs; cmp -s src/pdf_export/layers.rs /tmp/layers.rs && echo "NOT CHANGED: room"; run "no room around a form"; cp /tmp/layers.rs src/pdf_export/layers.rs
+          echo "=== end"
