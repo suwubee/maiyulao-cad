@@ -124,7 +124,7 @@ declare namespace cad {
     bbox: [number, number, number, number] | null; bbox_unavailable_reason: string | null;
     visible_entity_count: number; hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>;
     raw_top_level_entity_count: number; raw_top_level_hidden_count: number;
-    layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
+    layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; rgb?: [number, number, number]; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
     blocks: Array<{ name: string; count: number }>; frame_count: number;
   }
   interface RawEntityInfo {
@@ -425,6 +425,7 @@ declare namespace cad {
   /** Pass a directory path to run multi-sheet index, title-block & callout reference consistency audit. */
   function audit(fileOrProjectDir: string, opts?: Opts): Result;
   function diff(a: string, b: string, opts?: Opts): Result;
+  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a source_ref) draws that item alone into a PNG. */
   function render(path: string, out: string, opts?: Opts): Result;
   function schema(verb?: string): Result;
   function create(spec: object, out: string, opts?: Opts): Result;

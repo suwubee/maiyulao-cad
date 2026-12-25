@@ -669,7 +669,8 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
     let mut emitted_layers = 0usize;
 
     for ly in doc.layers.iter() {
-        let raw_idx = ly.color.index().unwrap_or(7);
+        let rgb = ly.color.true_color_rgb().map(|(r, g, b)| [r, g, b]);
+        let raw_idx = cad_kernel::reported_aci(ly.color.index().unwrap_or(7), rgb);
         let color = if (1..=255).contains(&raw_idx) { raw_idx as u8 } else { 7 };
         let is_hidden = scene.is_layer_hidden(&ly.name);
         let key = ly.name.to_ascii_lowercase();
@@ -694,6 +695,9 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
             "off": ly.is_off(),
             "hidden": is_hidden,
         });
+        if let Some(rgb) = rgb {
+            entry["rgb"] = json!(rgb);
+        }
         if safe != ly.name {
             entry["emitted_name"] = json!(safe);
         }
@@ -743,6 +747,10 @@ fn emit_referenced_blocks(
                 || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
             if emitted {
                 count += 1;
+            } else {
+                // Referenced blocks are decompiled separately from top-level entities.
+                // Keep unsupported members visible in loss_report instead of silently dropping them.
+                ctx.skip(&entity_type_label(ent));
             }
         }
         if count == 0 {

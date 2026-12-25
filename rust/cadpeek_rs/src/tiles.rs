@@ -1999,6 +1999,10 @@ pub struct TilePyramidOutcome {
     pub truncated: bool,
     pub bounds: [f64; 4],
     pub cad_bbox: [f64; 4],
+    /// Padded/square CAD coordinate grid mapped onto the tile pyramid (for HUD inverse projection),
+    /// kept separate so `cad_bbox` conserves the exact unpadded drawing `smart_bbox`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_grid_bbox: Option<[f64; 4]>,
     pub wgs84_bbox: Option<[f64; 4]>,
     pub mercator_bbox: Option<[f64; 4]>,
     pub epsg: Option<u32>,
@@ -2218,7 +2222,7 @@ const TILE_META = {meta_json};
       map.on('zoomend', () => updateHUD(null));
       updateHUD(null);
     }} else {{
-      const b = TILE_META.cad_bbox;
+      const b = TILE_META.tile_grid_bbox || TILE_META.bounds;
       const maxZ = TILE_META.max_zoom;
       const worldSize = ts * Math.pow(2, maxZ);
       const map = L.map('map', {{ crs: L.CRS.Simple, minZoom: TILE_META.min_zoom, maxZoom: maxZ + 2 }});
@@ -2402,6 +2406,93 @@ struct GeoJsonExportStats {
     truncated_segment_features: usize,
 }
 
+/// Contours of one filled shape as GeoJSON polygons, each `[outer, holes…]`.
+///
+/// A contour inside an odd number of larger ones is a hole of the smallest of them. Every other
+/// contour is an area of its own: separate regions, islands in holes, segments of a wide polyline.
+fn filled_polygons(
+    contours: &[Vec<[f64; 2]>],
+    to_xy: impl Fn(f64, f64) -> Option<[f64; 2]>,
+) -> Vec<Vec<Vec<[f64; 2]>>> {
+    use cad_kernel::entity_geom::hatch::{bbox_contains, interior_probe_point, loop_bbox};
+    struct Shape {
+        world: Vec<[f64; 2]>,
+        ring: Vec<[f64; 2]>,
+        bbox: [f64; 4],
+        probe: [f64; 2],
+        area: f64,
+    }
+    let shapes: Vec<Shape> = contours
+        .iter()
+        .filter_map(|contour| {
+            let (world, mut ring): (Vec<_>, Vec<_>) = contour
+                .iter()
+                .filter_map(|&p| to_xy(p[0], p[1]).map(|out| (p, out)))
+                .unzip();
+            if ring.len() < 3 {
+                return None;
+            }
+            if ring.first() != ring.last() {
+                ring.push(ring[0]);
+            }
+            Some(Shape {
+                bbox: loop_bbox(&world)?,
+                probe: interior_probe_point(&world)?,
+                area: cad_kernel::contour_signed_area(&world).abs(),
+                world,
+                ring,
+            })
+        })
+        .collect();
+    let boxes = RTree::bulk_load(
+        shapes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let [x0, y0, x1, y1] = s.bbox;
+                GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i)
+            })
+            .collect(),
+    );
+    let mut hole_of: Vec<Option<usize>> = vec![None; shapes.len()];
+    for (i, shape) in shapes.iter().enumerate() {
+        let around: Vec<usize> = boxes
+            .locate_in_envelope_intersecting(AABB::from_point(shape.probe))
+            .map(|node| node.data)
+            .filter(|&j| {
+                let outer = &shapes[j];
+                j != i
+                    && outer.area > shape.area * (1.0 + 1e-6)
+                    && bbox_contains(outer.bbox, shape.bbox)
+                    && cad_kernel::point_in_polygon(shape.probe[0], shape.probe[1], &outer.world)
+            })
+            .collect();
+        if around.len() % 2 == 1 {
+            hole_of[i] = around
+                .into_iter()
+                .min_by(|&a, &b| shapes[a].area.total_cmp(&shapes[b].area));
+        }
+    }
+    let mut polygons: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    let mut slot: Vec<Option<usize>> = vec![None; shapes.len()];
+    let mut holes = Vec::new();
+    for (i, shape) in shapes.into_iter().enumerate() {
+        match hole_of[i].filter(|&outer| hole_of[outer].is_none()) {
+            Some(outer) => holes.push((outer, shape.ring)),
+            None => {
+                slot[i] = Some(polygons.len());
+                polygons.push(vec![shape.ring]);
+            }
+        }
+    }
+    for (outer, ring) in holes {
+        if let Some(at) = slot[outer] {
+            polygons[at].push(ring);
+        }
+    }
+    polygons
+}
+
 fn export_ir_to_geojson(
     ir: &RichSceneIR,
     mapper: Option<&CadGeoMapper>,
@@ -2446,6 +2537,7 @@ fn export_ir_to_geojson(
     #[serde(tag = "type")]
     enum GeoGeom<'a> {
         Polygon { coordinates: &'a [Vec<[f64; 2]>] },
+        MultiPolygon { coordinates: &'a [Vec<Vec<[f64; 2]>>] },
         LineString { coordinates: &'a [[f64; 2]] },
         MultiLineString { coordinates: &'a [[ [f64; 2]; 2 ]] },
         Point { coordinates: [f64; 2] },
@@ -2635,32 +2727,23 @@ fn export_ir_to_geojson(
                 contours, style, ..
             } => {
                 let layer = layer_of(*style);
-                let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
-                for c in contours {
-                    let mut ring: Vec<[f64; 2]> =
-                        c.iter().filter_map(|p| to_xy(p[0], p[1])).collect();
-                    if ring.len() >= 3 {
-                        if let Some(&first) = ring.first() {
-                            if ring.last() != Some(&first) {
-                                ring.push(first);
-                            }
-                        }
-                        rings.push(ring);
-                    }
-                }
-                if !rings.is_empty() {
-                    write_feat(&mut count, &GeoFeature {
-                        kind: "Feature",
-                        geometry: GeoGeom::Polygon { coordinates: &rings },
-                        properties: GeoProps {
-                            layer,
-                            etype: "HATCH",
-                            closed: None,
-                            radius: None,
-                            text: None,
-                        },
-                    })?;
-                }
+                let areas = filled_polygons(contours, &to_xy);
+                let geometry = match areas.as_slice() {
+                    [] => continue,
+                    [area] => GeoGeom::Polygon { coordinates: area },
+                    _ => GeoGeom::MultiPolygon { coordinates: &areas },
+                };
+                write_feat(&mut count, &GeoFeature {
+                    kind: "Feature",
+                    geometry,
+                    properties: GeoProps {
+                        layer,
+                        etype: "HATCH",
+                        closed: None,
+                        radius: None,
+                        text: None,
+                    },
+                })?;
             }
             RichPrimitive::PositionedText(pt_data) => {
                 let crate::rich_ir::PositionedTextData {
@@ -2879,6 +2962,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let rad = -prepared.ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
+    let unpadded_cad_bbox = prepared.smart_bbox.unwrap_or(raw_cad_bbox);
     let cad_box = if let Some((xmin, ymin, xmax, ymax)) = prepared.smart_bbox {
         let bw = (xmax - xmin).abs();
         let bh = (ymax - ymin).abs();
@@ -2981,6 +3065,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             truncated: gj_truncated,
             bounds: bounds_out,
             cad_bbox: [cad_box.0, cad_box.1, cad_box.2, cad_box.3],
+            tile_grid_bbox: None,
             wgs84_bbox: wgs84_out,
             mercator_bbox: mercator_out,
             epsg: mapper.as_ref().and_then(|m| m.epsg),
@@ -3121,7 +3206,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     // Enumerate intersecting tile candidates across min_z..=max_z
     let mut zoom_grid_capped = false;
     let mut max_candidate_zoom: Option<u32> = None;
-    let (mode_str, bounds_out, cad_out_box, wgs84_out, mercator_out, candidates) =
+    let (mode_str, bounds_out, tile_grid_bbox, wgs84_out, mercator_out, candidates) =
         if let Some(ref m) = mapper {
             let mbox = m.bbox_cad_to_mercator(cad_box);
             let (lon_min, lat_min) = mercator_to_lonlat(mbox.0, mbox.1);
@@ -3146,7 +3231,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             (
                 "geo_xyz".to_string(),
                 [lon_min, lat_min, lon_max, lat_max],
-                [cad_box.0, cad_box.1, cad_box.2, cad_box.3],
+                Some([cad_box.0, cad_box.1, cad_box.2, cad_box.3]),
                 Some([lon_min, lat_min, lon_max, lat_max]),
                 Some([mbox.0, mbox.1, mbox.2, mbox.3]),
                 cands,
@@ -3181,7 +3266,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             (
                 "local_deepzoom".to_string(),
                 [sq_xmin, sq_ymin, sq_xmax, sq_ymax],
-                [sq_xmin, sq_ymin, sq_xmax, sq_ymax],
+                Some([sq_xmin, sq_ymin, sq_xmax, sq_ymax]),
                 None,
                 None,
                 cands,
@@ -3420,7 +3505,13 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         capped_by_max_tiles,
         truncated: tile_truncated,
         bounds: bounds_out,
-        cad_bbox: cad_out_box,
+        cad_bbox: [
+            unpadded_cad_bbox.0,
+            unpadded_cad_bbox.1,
+            unpadded_cad_bbox.2,
+            unpadded_cad_bbox.3,
+        ],
+        tile_grid_bbox,
         wgs84_bbox: wgs84_out,
         mercator_bbox: mercator_out,
         epsg: mapper.as_ref().and_then(|m| m.epsg),

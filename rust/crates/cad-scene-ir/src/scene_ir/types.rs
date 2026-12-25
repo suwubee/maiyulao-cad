@@ -238,6 +238,17 @@ impl SceneEntity {
             .map(std::borrow::Cow::Borrowed).collect(), paths.style)
     }
 
+    /// Box center of an entity that carries non-blank text.
+    pub(super) fn text_center(&self) -> Option<[f64; 2]> {
+        let text = self.text.as_ref()?;
+        (!text.trim().is_empty()).then(|| {
+            [
+                0.5 * (self.bbox[0] + self.bbox[2]),
+                0.5 * (self.bbox[1] + self.bbox[3]),
+            ]
+        })
+    }
+
     // A clamped spline can return to its start without a DXF closure flag.
     // Keep the reader flag and length unchanged. Only area consumers use this view.
     pub(super) fn closed_for_area(&self) -> bool {
@@ -294,6 +305,7 @@ pub struct QueryEntity<'a> {
     pub(super) viewport_ref: Option<(usize, u128)>,
     pub(super) layer_hidden: bool,
     pub(super) layer_frozen: bool,
+    pub(super) own: Option<OwnProperties<'a>>,
 }
 
 impl Serialize for SceneEntity {
@@ -304,6 +316,7 @@ impl Serialize for SceneEntity {
             viewport_ref: None,
             layer_hidden: false,
             layer_frozen: false,
+            own: None,
         }
         .serialize(serializer)
     }
@@ -324,6 +337,8 @@ impl Serialize for QueryEntity<'_> {
             aci: u16,
             #[serde(skip_serializing_if = "Option::is_none")]
             rgb: Option<[u8; 3]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            own: Option<OwnProperties<'a>>,
             space: &'a str,
             block_path: &'a [String],
             #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
@@ -358,7 +373,7 @@ impl Serialize for QueryEntity<'_> {
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             layer_frozen: bool,
         }
-        let Self { entity: e, include_points, viewport_ref, layer_hidden, layer_frozen } = *self;
+        let Self { entity: e, include_points, viewport_ref, layer_hidden, layer_frozen, own } = *self;
         Fields {
             source_document_id: e.source_document_id,
             handle: e.handle,
@@ -366,8 +381,9 @@ impl Serialize for QueryEntity<'_> {
             source_ref: viewport_ref.map(|(row, hash)| source::viewport_key(e.handle, row, hash)),
             etype: &e.etype,
             layer: &e.layer,
-            aci: if e.aci == 0 { 7 } else { e.aci },
+            aci: cad_kernel::reported_aci(if e.aci == 0 { 7 } else { e.aci }, e.rgb),
             rgb: e.rgb,
+            own,
             space: &e.space,
             block_path: &e.block_path,
             insert_handle_path: &e.insert_handle_path,
@@ -640,6 +656,8 @@ pub struct QueryResult<Row = SceneEntity> {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_properties: Option<DrawingProperties>,
     pub entities: Vec<Row>,
 }
 
@@ -659,6 +677,8 @@ pub struct BlockInstancesResult<Row = BlockInstanceRow> {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_properties: Option<DrawingProperties>,
     pub instances: Vec<Row>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<crate::block_defs::BlockDefinitionOut>>,
@@ -1131,7 +1151,7 @@ pub struct NormalizedScene {
     pub(super) model_clips: BTreeMap<Arc<[String]>, ActiveClip>,
     pub entity_rtree: cad_kernel::canonical_scene::EntityIndex,
     pub block_rtree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
-    pub text_rtree: RTree<GeomWithData<[f64; 2], usize>>,
+    pub(super) text_rtree: OnceLock<RTree<GeomWithData<[f64; 2], usize>>>,
     /// Linear scale factor `paper_units / model_units` for each `space` (default `1.0`).
     /// For a 1:100 PaperSpace viewport, `space_scales["Layout1:VP2"] = 0.01`, so real-world
     /// length is `paper_len / scale` and real-world area is `paper_area / (scale * scale)`.
@@ -1165,6 +1185,16 @@ pub struct NormalizedScene {
 }
 
 impl NormalizedScene {
+    /// Centers of the non-blank texts, with their `entities` index. Built on the first use.
+    pub fn text_rtree(&self) -> &RTree<GeomWithData<[f64; 2], usize>> {
+        self.text_rtree.get_or_init(|| {
+            let centers = self.entities.iter().enumerate().filter_map(|(idx, ent)| {
+                Some(GeomWithData::new(ent.text_center()?, idx))
+            });
+            RTree::bulk_load(centers.collect())
+        })
+    }
+
     /// Canonical list of scene degradation reasons (MINSERT/entity truncation, block depth/cycle
     /// limits, missing/cyclic XREFs, spline/projection errors, plot unit errors, and document
     /// probe reasons), deduplicated in deterministic order.

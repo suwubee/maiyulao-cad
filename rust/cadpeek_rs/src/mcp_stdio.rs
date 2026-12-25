@@ -1504,7 +1504,7 @@ fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, C
 
 fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value, CadError> {
     for name in ["bbox","norm","layer","layers","types","type","entity_type","entity_types",
-        "instances","include_blocks","loops","rooms","line_faces","mixed_faces","block","block_name","text","pattern",
+        "instances","include_blocks","include_properties","loops","rooms","line_faces","mixed_faces","block","block_name","text","pattern",
         "like_bbox","sample_bbox","include_points","with_axes","tiles","preview","split_frames",
         "export_cad_dir","ctb","grid","labels_json","scale","unit","csv_dir"] {
         if args.get(name).is_some_and(|v| !v.is_null() && v != false) {
@@ -1559,6 +1559,38 @@ fn extract_eval_inline_image(eval_out: &Value, config: &McpServerConfig) -> Opti
     Some(bytes)
 }
 
+fn eval_instruction_budget(timeout_ms: Option<u64>) -> usize {
+    match timeout_ms {
+        Some(ms) => (ms.clamp(1, 120_000) as usize).saturating_mul(500),
+        None => 5_000_000,
+    }
+}
+
+fn eval_with_wall_deadline<T>(timeout_ms: Option<u64>, run: impl FnOnce() -> T) -> T {
+    let Some(ms) = timeout_ms.map(|m| m.clamp(1, 120_000)) else {
+        return run();
+    };
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let timer_flag = std::sync::Arc::clone(&flag);
+    let handle = std::thread::Builder::new()
+        .name("cad-eval-deadline".to_owned())
+        .spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                done_rx.recv_timeout(std::time::Duration::from_millis(ms))
+            {
+                timer_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .ok();
+    let out = cad_kernel::request_ctx::with_request(Some(flag), run);
+    drop(done_tx);
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+    out
+}
+
 fn tool_cad_eval(
     args: &Value,
     config: &McpServerConfig,
@@ -1567,10 +1599,7 @@ fn tool_cad_eval(
     let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
     #[cfg(feature = "agent-compiler")]
     {
-        let max_instructions = match timeout_ms {
-            Some(ms) => ((ms.clamp(100, 120_000) as usize).saturating_mul(500)).max(5_000_000),
-            None => 5_000_000,
-        };
+        let max_instructions = eval_instruction_budget(timeout_ms);
         let ws = config
             .workspace
             .clone()
@@ -1581,7 +1610,10 @@ fn tool_cad_eval(
             filename: "cad_eval.js".to_owned(),
             ..Default::default()
         };
-        let eval_out = crate::compiler_host::eval_cad_script(code, &opts).map_err(|err_val| {
+        let eval_out = eval_with_wall_deadline(timeout_ms, || {
+            crate::compiler_host::eval_cad_script(code, &opts)
+        })
+        .map_err(|err_val| {
             let msg = serde_json::to_string(&err_val).unwrap_or_else(|_| {
                 err_val
                     .get("message")
@@ -1680,6 +1712,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
         crate::scene_ir::instance_mode(&types, opt_bool(args, "instances", false), group_hint)?;
     let block_name = opt_str(args, "block_name").or_else(|| opt_str(args, "block"));
     let include_blocks = opt_bool(args, "include_blocks", false);
+    let include_properties = opt_bool(args, "include_properties", false);
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
@@ -1697,6 +1730,8 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
         has_like_bbox: has_like,
         has_instances,
         include_blocks,
+        include_properties,
+        all_layouts: layout.eq_ignore_ascii_case("all"),
         has_block: block_name.is_some(),
         count_only,
         group_by: raw_group,
@@ -1938,7 +1973,8 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
         };
         let page = QueryPage::load_with_opts(
             file, layout, !no_rotate, &filter, crate::scene_ir::PageCursor::new(offset, limit), true,
-        )?;
+        )?
+        .with_properties(file, layout, include_properties)?;
         let res = page.instances()?;
         let blocks = if include_blocks {
             let ref_names: Vec<String> = res
@@ -2026,7 +2062,8 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     };
     let page = QueryPage::load_with_opts(
         file, layout, !no_rotate, &filter, crate::scene_ir::PageCursor::new(offset, eff_limit), false,
-    )?;
+    )?
+    .with_properties(file, layout, include_properties)?;
     let res = page.entities(include_points, include_occluded)?;
     let doc_id = crate::cache_version::verify_request_snapshot_version_typed(
         Path::new(file),
@@ -2397,6 +2434,8 @@ fn measure_with_context(
                 layers: &layers,
                 bbox: bounds,
                 limit,
+                unit: explicit_unit,
+                scale: eff_scale,
                 pack: &pack,
             },
         )?;
@@ -2421,6 +2460,8 @@ fn measure_with_context(
                 bbox: bounds,
                 include_vertices,
                 limit,
+                unit: explicit_unit,
+                scale: eff_scale,
                 pack: &pack,
             },
         )?;
@@ -2886,6 +2927,7 @@ fn tool_cad_svg(args: &Value, config: &McpServerConfig) -> Result<Value, CadErro
         max_px: opt_u32(args, "max_px", 1600).clamp(8, 4096),
         ctb: opt_str(args, "ctb"),
         font: opt_str(args, "font"),
+        shx_dir: opt_str(args, "shx_dir"),
         layers: (!layers.is_empty()).then_some(layers.as_slice()),
     })?;
     serde_json::to_value(&res)
@@ -2922,6 +2964,7 @@ fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, CadErro
         layers: (!layers.is_empty()).then_some(layers.as_slice()),
         plot: opt_bool(args, "plot", false),
         stb_layers: opt_str(args, "stb_layers"),
+        shx_dir: opt_str(args, "shx_dir"),
     })? {
         PdfRenderOutput::SplitFrames(res) => to_wire_value(&res).map_err(|e| {
             CadError::runtime(format!("Failed serializing split-frames PDF result: {e}"))
@@ -4773,5 +4816,26 @@ mod tests {
             let after = serde_json::to_string(&payload).unwrap();
             assert_eq!(before, after, "{tag}: must be attach_agent_fields fixed point");
         }
+    }
+
+    #[test]
+    fn test_eval_instruction_budget_and_wall_deadline() {
+        assert_eq!(eval_instruction_budget(None), 5_000_000);
+        assert_eq!(eval_instruction_budget(Some(20)), 10_000);
+        assert_eq!(eval_instruction_budget(Some(0)), 500);
+        assert_eq!(eval_instruction_budget(Some(200_000)), 60_000_000);
+
+        let flagged = eval_with_wall_deadline(Some(20), || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            cad_kernel::request_ctx::current_request()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        assert!(flagged, "wall-clock deadline must trip active CancelFlag");
+
+        let early = eval_with_wall_deadline(Some(5_000), || {
+            cad_kernel::request_ctx::current_request()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        assert!(!early, "early return must leave CancelFlag clear");
     }
 }

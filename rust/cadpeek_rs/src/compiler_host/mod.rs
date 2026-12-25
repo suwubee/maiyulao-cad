@@ -11,6 +11,7 @@ mod geometry_ops;
 mod label_layout;
 mod log_guard;
 mod pdf_import;
+mod render_call;
 mod sketch_dm;
 mod sketch_solver;
 
@@ -464,8 +465,7 @@ impl CadCompilerHost {
             "query" => {
                 let raw = req_arg_str(args, 0, "query(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_query_in_process(&p, args.get(1).and_then(Value::as_object))
-                    .map(HostReturn::Json)
+                query_file(&p, args.get(1).and_then(Value::as_object)).map(HostReturn::Json)
             }
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
@@ -492,7 +492,7 @@ impl CadCompilerHost {
                 let raw_out = req_arg_str(args, 1, "render(path, out, opts?)")?;
                 let pi = self.resolve_str(raw_in)?;
                 let po = self.resolve_str(raw_out)?;
-                call_render_in_process(&pi, &po, args.get(2).and_then(Value::as_object))
+                render_call::render_file(&pi, &po, args.get(2).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
             "schema" => {
@@ -524,10 +524,12 @@ impl CadCompilerHost {
                 let protect = args.get(3).and_then(Value::as_object);
                 let src_path = self.resolve_str(src_raw)?;
                 let out_path = self.resolve_str(out_raw)?;
+                // Two handles of one path can hold different versions of the file.
+                let snapshot = tx_val.get("snapshot_version").and_then(Value::as_str);
                 let preloaded = self
                     .docs
                     .values()
-                    .find(|d| d.path_str == src_path)
+                    .find(|d| d.path_str == src_path && snapshot.is_some_and(|s| s == d.version.token()))
                     .map(|d| (std::sync::Arc::clone(&d.cached), d.version));
                 let res =
                     commit_edit_in_process(&src_path, tx_val, &out_path, protect, preloaded)?;
@@ -697,6 +699,7 @@ impl CadCompilerHost {
             if ir.cached_entities.is_empty() && !ir.nodes.is_empty() {
                 ir.evaluate_all().map_err(format_coach_ir_error)?;
             }
+            ir.refresh().map_err(format_coach_ir_error)?;
             let spec = ir.flatten_draw_spec_checked().map_err(format_coach_ir_error)?;
             self.update_ir_entity_accounting(handle_id)?;
             return crate::drawing::create(&spec, &out_path);
@@ -711,6 +714,7 @@ impl CadCompilerHost {
         if matches!(
             method,
             "addNode" | "removeNode" | "evaluate" | "patchParams" | "patchNode"
+                | "inspect" | "toJSON" | "flatten"
         ) {
             self.update_ir_entity_accounting(handle_id)?;
         }
@@ -723,6 +727,9 @@ fn dispatch_ir_mutation(
     method: &str,
     args: &[Value],
 ) -> Result<Value, String> {
+    if matches!(method, "inspect" | "toJSON" | "flatten") {
+        ir.refresh().map_err(format_coach_ir_error)?;
+    }
     match method {
         "param" => {
             let name = req_arg_str(args, 0, "ir.param(name, value)")?;
@@ -733,15 +740,13 @@ fn dispatch_ir_mutation(
                 .ok_or_else(|| {
                     format!("InvalidArgs: ir.param('{name}', value) requires a finite number")
                 })?;
-            ir.params.insert(name.to_owned(), val);
+            ir.set_params(BTreeMap::from([(name.to_owned(), val)]));
             Ok(json!({ "ok": true, "name": name, "value": val }))
         }
         "setParams" => {
             let updates = parse_f64_param_map(args.first(), "ir.setParams(obj)")?;
             let count = updates.len();
-            for (k, v) in updates {
-                ir.params.insert(k, v);
-            }
+            ir.set_params(updates);
             Ok(json!({ "ok": true, "count": count }))
         }
         "addNode" => {
@@ -1181,6 +1186,12 @@ pub(super) fn call_inspect_in_process(
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 
+/// `cad.query(path, opts)`: the rows and what is added to them come from one version of the file.
+fn query_file(path: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
+    let layout = opts.and_then(|o| o.get("layout")).and_then(Value::as_str).unwrap_or("auto");
+    crate::with_request_layout_snapshot(path, layout, || call_query_in_process(path, opts))
+}
+
 pub(super) fn call_query_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
@@ -1216,6 +1227,10 @@ pub(super) fn call_query_in_process(
         .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_properties = opts
+        .and_then(|o| o.get("include_properties"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let instances = opts
         .and_then(|o| o.get("instances"))
         .and_then(Value::as_bool)
@@ -1243,11 +1258,13 @@ pub(super) fn call_query_in_process(
         has_like_bbox: false,
         has_instances: instances,
         include_blocks: false,
+        include_properties,
+        all_layouts: layout.eq_ignore_ascii_case("all"),
         has_block: block.is_some(),
         count_only,
         group_by: raw_group,
         offset,
-        is_dir: false,
+        is_dir: Path::new(path).is_dir(),
         has_spatial_filter: bbox.is_some(),
         has_layer_filter: !layers.is_empty(),
         has_type_filter: !etypes.is_empty(),
@@ -1284,7 +1301,8 @@ pub(super) fn call_query_in_process(
         &filter,
         crate::scene_ir::PageCursor::new(offset, limit),
         instances,
-    )?;
+    )?
+    .with_properties(path, layout, include_properties)?;
     if instances {
         let out = page.instances()?;
         serde_json::to_value(out).map_err(|e| e.to_string())
@@ -1448,98 +1466,6 @@ pub(super) fn call_diff_in_process(
         "color",
     )?;
     serde_json::to_value(out).map_err(|e| e.to_string())
-}
-
-pub(super) fn call_render_in_process(
-    path: &str,
-    out_path: &str,
-    opts: Option<&Map<String, Value>>,
-) -> Result<Value, String> {
-    let layout = opts
-        .and_then(|o| o.get("layout"))
-        .and_then(Value::as_str)
-        .unwrap_or("auto");
-    let auto_rotate = !opts
-        .and_then(|o| o.get("no_rotate"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let theme = opts
-        .and_then(|o| o.get("theme"))
-        .and_then(Value::as_str)
-        .unwrap_or("color");
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?
-        .map(|[a, b, c, d]| (a, b, c, d));
-    let ext = Path::new(out_path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "pdf" {
-        let out = crate::pdf_export::export_pdf_options(
-            path,
-            out_path,
-            layout,
-            auto_rotate,
-            theme,
-            bbox,
-            None,
-            None,
-            false,
-            None,
-            false,
-            None,
-        )?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
-    } else if ext == "svg" {
-        let max_px = opts
-            .and_then(|o| o.get("max_px"))
-            .and_then(Value::as_u64)
-            .map(|n| n as u32)
-            .unwrap_or(1600);
-        let out = crate::svg_labels::export_svg_with_font(
-            path,
-            out_path,
-            layout,
-            auto_rotate,
-            theme,
-            bbox,
-            max_px,
-            None,
-            None,
-            None,
-        )?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
-    } else {
-        let max_px = opts
-            .and_then(|o| o.get("max_px"))
-            .and_then(Value::as_u64)
-            .map(|n| n as u32)
-            .unwrap_or(1200);
-        let max_kb = opts
-            .and_then(|o| o.get("max_kb"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(100);
-        let (out, _labels) = crate::render::render_file_with_labels_opts(
-            path,
-            out_path,
-            layout,
-            auto_rotate,
-            theme,
-            bbox,
-            max_px,
-            max_kb,
-            None,
-            None,
-            false,
-            &[],
-            None,
-            None,
-            None,
-            false,
-        )?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
-    }
 }
 
 pub(super) fn call_note_in_process(
@@ -2370,6 +2296,49 @@ return dec;
         assert_eq!(replayed["result"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+
+    #[test]
+    fn decompiler_reports_unsupported_entities_inside_referenced_blocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "cadpeek_decompile_block_loss_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.block("MIXED", (b) => {
+  b.line(0, 0, 10, 0);
+  b.raw({ type: "hatch", layer: "0", points: [[0, 0], [10, 0], [10, 10], [0, 10]], pattern: "SOLID" });
+});
+d.insert("MIXED", 20, 20);
+d.save("block.dxf");
+const doc = cad.open("block.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let report = &out["result"]["loss_report"];
+        assert!(
+            report["skipped_count"].as_u64().unwrap_or(0) > 0,
+            "referenced block loss must be reported: {report}"
+        );
+        let skipped = report["skipped_by_type"]
+            .as_object()
+            .expect("skipped_by_type object");
+        assert!(
+            skipped.keys().any(|key| key.contains("Hatch")),
+            "expected unsupported block HATCH in loss report: {skipped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn decompiler_preserves_entity_level_aci_colors_across_types_and_blocks() {

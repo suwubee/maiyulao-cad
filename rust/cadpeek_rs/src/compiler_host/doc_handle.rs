@@ -297,9 +297,10 @@ fn build_summary_layers(
         let frozen = st.is_some_and(|s| s.frozen);
         let off = st.is_some_and(|s| s.off);
         let hidden = st.is_some_and(|s| !s.visible);
-        let color = st.map_or(7, |s| s.aci);
+        let rgb = st.and_then(|s| s.true_color).map(|(r, g, b)| [r, g, b]);
+        let color = cad_kernel::reported_aci(st.map_or(7, |s| s.aci), rgb);
         let name = layer.name.clone();
-        layers_out.push(json!({
+        let mut entry = json!({
             "name": name,
             "frozen": frozen,
             "off": off,
@@ -308,7 +309,11 @@ fn build_summary_layers(
             "visible_count": ctx.visible_by_layer.get(&name).copied().unwrap_or(0),
             "hidden_count": ctx.hidden_by_layer.get(&name).copied().unwrap_or(0),
             "raw_top_level_count": ctx.raw_by_layer.get(&name).copied().unwrap_or(0),
-        }));
+        });
+        if let Some(rgb) = rgb {
+            entry["rgb"] = json!(rgb);
+        }
+        layers_out.push(entry);
     }
     for (name, &raw_cnt) in &ctx.raw_by_layer {
         if seen.insert(name.to_ascii_lowercase()) {
@@ -427,11 +432,9 @@ impl OpenDocHandle {
                 let sc = self.scene(false)?;
                 serde_json::to_value(sc.hidden_layer_summary()).map_err(|e| e.to_string())
             }
-            "snapshotVersion" => {
-                let fresh = crate::cache_version::FileVersion::read(&self.path, Some(self.version))
-                    .map_err(|e| e.to_string())?;
-                Ok(Value::String(fresh.token()))
-            }
+            // The version this handle was read from, not the one on disk now: an edit built from
+            // these entities must be refused once the file has changed.
+            "snapshotVersion" => Ok(Value::String(self.version.token())),
             "entities" => {
                 if opts
                     .and_then(|o| o.get("expand_blocks"))
@@ -522,7 +525,7 @@ impl OpenDocHandle {
                     .ok_or_else(|| "InvalidArgs: render(out, opts?) requires output path".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
                 self.dispatch_in_view(args.get(1).and_then(Value::as_object), |o| {
-                    super::call_render_in_process(&self.path_str, &out_path.to_string_lossy(), Some(o))
+                    super::render_call::call_render_in_process(&self.path_str, &out_path.to_string_lossy(), Some(o))
                 })
             }
             "saveAs" => {

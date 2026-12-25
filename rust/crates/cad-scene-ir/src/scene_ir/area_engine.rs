@@ -3012,8 +3012,9 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
 
             let env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
             let mut text_hits: Vec<usize> = scene
-                .text_rtree
+                .text_rtree()
                 .locate_in_envelope_intersecting(env)
+                .filter(|hit| include_occluded || !scene.entities[hit.data].occluded_by_wipeout)
                 .filter(|hit| !native_paper || scene.entities[hit.data].space.eq_ignore_ascii_case(&scene.active_layout))
                 .filter_map(|cand| {
                     let p = *cand.geom();

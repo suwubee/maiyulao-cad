@@ -78,6 +78,21 @@ impl EntityColor {
     }
 }
 
+/// Add the linetypes of an edit. A name the drawing already has keeps its
+/// pattern, so the same request can be sent twice.
+pub(super) fn add_linetypes(
+    doc: &mut CadDocument,
+    batch: &mut super::batch::Batch,
+    specs: Vec<LineTypeSpec>,
+) -> Result<(), crate::CadError> {
+    let new: Vec<_> = specs
+        .into_iter()
+        .filter(|s| !doc.line_types.contains(&s.name))
+        .collect();
+    batch.new_linetypes = new.iter().map(|s| s.name.clone()).collect();
+    linetypes(doc, new).map_err(crate::CadError::invalid_args)
+}
+
 pub(super) fn linetypes(doc: &mut CadDocument, specs: Vec<LineTypeSpec>) -> Result<(), String> {
     if specs.len() > 1024 {
         return Err("too many linetypes".into());
@@ -236,7 +251,7 @@ pub(super) fn pattern(
         let mut pat = HatchPattern::new(opts.name.unwrap_or("USER"));
         let sc = positive(opts.scale.unwrap_or(1.0), "pattern_scale")?;
         let extra = opts.angle.unwrap_or(0.0).rem_euclid(360.0).to_radians();
-        let (cea, sea) = (extra.cos(), extra.sin());
+        // Add the lines as given: the setters below scale and rotate them.
         for line in lines {
             if !line.angle_deg.is_finite() || !line.offset[0].is_finite() || !line.offset[1].is_finite() || line.dashes.iter().any(|d| !d.is_finite()) {
                 return Err("custom hatch pattern line has non-finite values".into());
@@ -245,13 +260,11 @@ pub(super) fn pattern(
             if !bx0.is_finite() || !by0.is_finite() {
                 return Err("custom hatch base point must be finite".into());
             }
-            let ang = line.angle_deg.to_radians() + extra;
-            let [ox0, oy0] = line.offset;
             pat.add_line(HatchPatternLine {
-                angle: ang,
-                base_point: Vector2::new((bx0 * cea - by0 * sea) * sc, (bx0 * sea + by0 * cea) * sc),
-                offset: Vector2::new((ox0 * cea - oy0 * sea) * sc, (ox0 * sea + oy0 * cea) * sc),
-                dash_lengths: line.dashes.iter().map(|&d| d * sc).collect(),
+                angle: line.angle_deg.to_radians(),
+                base_point: Vector2::new(bx0, by0),
+                offset: Vector2::new(line.offset[0], line.offset[1]),
+                dash_lengths: line.dashes.clone(),
             });
         }
         h.is_solid = false;
@@ -269,12 +282,9 @@ pub(super) fn pattern(
         return Ok(());
     }
     let user_scale = positive(opts.scale.unwrap_or(1.0), "pattern_scale")?;
-    let eff_scale = if matches!(units, 1 | 2) {
-        user_scale / 25.4
-    } else {
-        user_scale
-    };
-    let pat_lines = cad_kernel::hatch_patterns::builtin_pat_lines(&name_upper, eff_scale, 0.0)
+    // Only convert the units here: `set_pattern_scale` below scales the lines.
+    let unit_scale = if matches!(units, 1 | 2) { 1.0 / 25.4 } else { 1.0 };
+    let pat_lines = cad_kernel::hatch_patterns::builtin_pat_lines(&name_upper, unit_scale, 0.0)
         .ok_or_else(|| format!("unknown hatch pattern '{name_upper}'; pass SOLID, a standard acad.pat name, or pattern_lines"))?;
     let mut pat = HatchPattern::new(name_upper);
     for pl in pat_lines {
