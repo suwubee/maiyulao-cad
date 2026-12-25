@@ -1,0 +1,60 @@
+name: PDF with three decimals, compared with main
+on:
+  push:
+    branches: ["check/pdf-decimals"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - id: exe
+        uses: actions/cache@v4
+        with:
+          path: exe
+          key: cad-two-exes-${{ hashFiles('rust/**') }}
+      - name: Build main and the change
+        if: steps.exe.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p exe
+          build() { (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | grep -E "^error|^ *-->|Finished" -A6 | tail -60); cp "$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)" "exe/$1"; }
+          build change
+          git checkout -q 91c714ad -- rust/cadpeek_rs/src
+          build main
+      - name: Compare
+        run: |
+          sudo apt-get install -y -qq poppler-utils >/dev/null 2>&1
+          pip install -q pikepdf numpy ezdxf 2>&1 | tail -1
+          mkdir -p drawings && python3 check/plan.py drawings
+          echo "=== start"
+          cmp exe/main exe/change && echo "SAME PROGRAM"
+          python3 check/compare.py "$PWD/exe/main" "$PWD/exe/change" out drawings/*.dxf $(find tests/fixtures -name '*.dwg' -o -name '*.dxf' | sort) 2>&1
+          echo "=== end"
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@nextest
+      - name: The tests with the change, without rounding (as main), and without the exception for tiny shapes
+        run: |
+          cd rust/cadpeek_rs
+          F=src/pdf_export/page_points.rs
+          cp $F /tmp/keep.rs
+          run() { echo "--- $1"; cargo nextest run --locked --cargo-profile ci --no-default-features --features cli --no-fail-fast --lib -E 'test(pdf_export)' 2>&1 | grep -E "PASS|FAIL|Summary|^error|panicked|-->" | sort | uniq | tail -40 || true; }
+          echo "=== start"
+          run change
+          sed -i 's/        if exact {/        if exact || true {/' $F; run "as main"
+          cp /tmp/keep.rs $F
+          sed -i 's/        if exact {/        if exact \&\& false {/' $F; run "always rounded"
+          echo "=== end"
