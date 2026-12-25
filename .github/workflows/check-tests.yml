@@ -1,0 +1,32 @@
+name: Script rendering together with PR 573
+on:
+  push:
+    branches: ["check/render-with-573"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [new, old]
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Put the earlier render call back
+        if: matrix.source == 'old'
+        run: git checkout -q 3a55f796 -- rust/cadpeek_rs/src/compiler_host/render_call.rs
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Run the tests about rendering and scripts
+        run: |
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-fail-fast --color never -p maiyulao-cad --no-default-features --features cli \
+            -E 'binary(/compiler_host|command_dispatch|render/) or test(/render|svg|pdf/)' 2>&1 | tee out.txt; code=${PIPESTATUS[0]}
+          echo "=== result"; grep -E "^error" out.txt | sort | uniq -c; grep -A8 -E "^error\[E0063" out.txt | head -30; grep -E "^ +FAIL" out.txt | sed -E 's/\[[^]]*\]//' | sort -u; grep -E "Summary" out.txt; echo "=== end"
+          exit $code
