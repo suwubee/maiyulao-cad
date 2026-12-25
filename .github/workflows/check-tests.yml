@@ -1,0 +1,36 @@
+name: DXF saved as DWG, with and without the change
+on:
+  push:
+    branches: ["check/dwg-readback"]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [change, main]
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@nextest
+      - name: Take the source of main, with the tests of the change
+        if: matrix.code == 'main'
+        run: git checkout -q cf44e08f -- rust/cadpeek_rs/src rust/crates
+      - name: Save and annotate the drawings of the repository
+        run: |
+          (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -40)
+          EXE=$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)
+          echo "=== start"; python3 check/run.py "$EXE" tests/fixtures; echo "=== end"
+      - name: Tests
+        run: |
+          cd rust/cadpeek_rs
+          echo "=== tests"
+          cargo nextest run --locked --cargo-profile ci --no-default-features --features cli --no-fail-fast --test cli_annotate_diff --lib -E 'binary(cli_annotate_diff) | test(writeback)' 2>&1 | grep -E "PASS|FAIL|Summary|error|panicked" | sort | uniq | tail -90 || true
+          echo "=== tests end"
