@@ -31,4 +31,4 @@ def one(f):
             print("   annotate ->", out, "ok" if v.get("ok") and "error_code" not in v else "REFUSED " + str(v.get("message"))[:300], v.get("degraded_reasons"), [w[:160] for w in (v.get("write_warnings") or [])[:8]], flush=True)
         if (pathlib.Path(t) / "out.dxf").exists() and src.endswith("dwg"):
             if save(t, "out.dxf", "back.dwg", "false") or save(t, "out.dxf", "back.dwg", "true"): diff(t, src, "back.dwg")
-for f in [root / "public_dwgs" / "sample_AC1014.dwg", root / "torture_master.dxf"] + sorted(root.glob("*.dxf")): one(f)
+for f in [root / "public_dwgs" / "sample_AC1014.dwg"] + [f for f in sorted(root.rglob("*.dxf")) if f.name != "torture_master.dxf"] + [root / "torture_master.dxf"]: one(f)
