@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 pub use cad_kernel::sort_order::SortOrderIndex;
 pub use normalize::{build_rich_scene_ir, build_rich_scene_ir_prepared, PreparedLayout};
-pub(crate) use normalize::build_rich_scene_ir_prepared_with_font;
+pub(crate) use normalize::{build_rich_scene_ir_prepared_with_font, build_rich_scene_ir_prepared_with_origins};
 
 // ============================================================================
 // 2. Compact Deduplicated StyleTable & RichPrimitive Stream
@@ -634,6 +634,13 @@ pub struct RichSceneIR {
 }
 
 impl RichSceneIR {
+    /// The primitives of each entity in a block, with the number of the block instance. Empty unless
+    /// the scene was built with origins.
+    pub(crate) fn block_ranges(&self) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
+        let in_block = self.origins.ranges.iter().filter(|(_, _, instance)| *instance != 0);
+        in_block.map(|(range, _, instance)| (range.clone(), *instance))
+    }
+
     /// Never publish a partial drawing after a single MTEXT exceeded the layout budget.
     pub(crate) fn check_text_layout(&self) -> Result<(), String> {
         if self.unsupported_kinds.contains(&"MTEXT_RUN_LIMIT") {
