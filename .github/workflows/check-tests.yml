@@ -1,0 +1,44 @@
+name: Default styles, with and without the change
+on:
+  push:
+    branches: ["check/default-styles"]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [change, main, change578]
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@nextest
+      - name: Take the source of main
+        if: matrix.code == 'main'
+        run: git checkout -q 43a22f7e -- rust/cadpeek_rs/src rust/crates && rm -f rust/cadpeek_rs/src/writeback/default_styles.rs
+      - name: Take the source of PR 578 and add the change
+        if: matrix.code == 'change578'
+        run: |
+          git fetch -q https://github.com/daugf2527/maiyulao-cad refs/pull/578/head
+          git diff 43a22f7e HEAD -- rust/cadpeek_rs/src/writeback > /tmp/ours.patch
+          git checkout -q FETCH_HEAD -- rust tests
+          git apply --3way /tmp/ours.patch
+          git status --short | grep -E "^(U|AA)" && exit 1 || true
+      - name: Annotate the drawings of the repository
+        run: |
+          (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -40)
+          EXE=$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)
+          echo "=== start"; python3 check/run.py "$EXE" tests/fixtures; echo "=== end"
+      - name: Tests
+        run: |
+          cd rust/cadpeek_rs
+          echo "=== tests"
+          cargo nextest run --locked --cargo-profile ci --no-default-features --features cli --no-fail-fast --lib -E 'test(writeback)' 2>&1 | grep -E "PASS|FAIL|Summary|error|panicked|-->" | sort | uniq | tail -90 || true
+          echo "=== tests end"
