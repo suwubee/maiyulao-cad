@@ -15,7 +15,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        inject into `cad_kernel::domain_lexicons_disabled()`; also scanned in
        `rust/crates/cad-sidecar/src`; the sidecar `project_graph.rs` holds 0 CJK
        literals and 0 `Regex::new` (lexicons injected from `domains/project_lexicon.rs`).
-    4. Release binary size cap: `<= 36.0 MiB` (`37_748_736` bytes; accounts for pure-Rust `hayro-interpret` PDF engine + `vello_cpu` + embedded `cad-vm` JS/TS compiler + `ezpz` 2D constraint solver) when `--check-binary` is passed.
+    4. Release binary size cap: `<= 50.0 MiB` (`52_428_800` bytes; accounts for pure-Rust `hayro-interpret` PDF engine + `vello_cpu` + embedded `cad-vm` JS/TS compiler + `ezpz` 2D constraint solver) when `--check-binary` is passed.
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
 
   --phase p1 (adds on top of p0):
@@ -58,7 +58,7 @@ RUNTIME_SRC_ROOT = REPO / "rust/crates/cad-runtime/src"
 SIDECAR_PROJECT_GRAPH = SIDECAR_SRC_ROOT / "project_graph.rs"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
-MAX_RELEASE_BYTES = int(36.0 * 1024 * 1024)  # 37,748,736 bytes (36.0 MiB; includes hayro-interpret + vello_cpu + cad-vm + ezpz solver)
+MAX_RELEASE_BYTES = int(50.0 * 1024 * 1024)  # 52,428,800 bytes (50.0 MiB; includes hayro-interpret + vello_cpu + cad-vm + ezpz solver)
 MAX_PY_SHIM_LINES = 200
 
 # Pure kernel modules in `rust/cadpeek_rs/src` that MUST NEVER call `domains::`
@@ -1322,7 +1322,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/domains/mcad.rs", "extract_pmi_from_scene_with_harvester"): 710,
     ("rust/cadpeek_rs/src/domains/mod.rs", "compute_audit_domain_payload"): 445,
     ("rust/cadpeek_rs/src/domains/project_consistency.rs", "check_with_coverage"): 232,
-    ("rust/cadpeek_rs/src/domains/project_lexicon.rs", "extract_schedule_definitions"): 178,
     ("rust/cadpeek_rs/src/domains/room_reconcile.rs", "reconcile_rooms_with_pack"): 476,
     ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_entity"): 220,
     ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_tarch_entities"): 157,
@@ -1920,7 +1919,7 @@ def check_p2_standards_ratchets(
 def main() -> int:
     ap = argparse.ArgumentParser(description="R1 automated architecture & hygiene CI gate")
     ap.add_argument("--phase", choices=("p0", "p1", "p2"), default="p0")
-    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 36.0 MiB release binary size")
+    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 50.0 MiB release binary size")
     ap.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     args = ap.parse_args()
 

@@ -1191,6 +1191,14 @@ fn resolve_lineweight_mm_x100(
 // Core Normalizer Context
 // ============================================================================
 
+fn build_complex_linetype_map(doc: &CadDocument) -> HashMap<String, &LineType> {
+    doc.line_types
+        .iter()
+        .filter(|lt| linetype::is_complex_linetype(lt))
+        .map(|lt| (lt.name.to_ascii_lowercase(), lt))
+        .collect()
+}
+
 struct PreparedRichXref<'a> {
     prep_id: usize,
     xref: &'a ResolvedXref,
@@ -1201,6 +1209,7 @@ struct PreparedRichXref<'a> {
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
     anno_active_scale_name: String,
     lt_by_handle: Arc<HashMap<Handle, String>>,
+    linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
     children: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
@@ -1223,13 +1232,7 @@ impl<'a> PreparedRichXref<'a> {
             for (k, v) in child_lt {
                 merged_linetypes.entry(k).or_insert(v);
             }
-            let child_complex_lt: HashMap<String, &'a LineType> = xr
-                .doc
-                .line_types
-                .iter()
-                .filter(|lt| linetype::is_complex_linetype(lt))
-                .map(|lt| (lt.name.to_ascii_lowercase(), lt))
-                .collect();
+            let child_complex_lt = build_complex_linetype_map(&xr.doc);
             let children =
                 Self::build_map(&eff_layer_states, &xr.children, merged_linetypes, next_prep_id);
             out.insert(
@@ -1244,6 +1247,9 @@ impl<'a> PreparedRichXref<'a> {
                     xclip_index: Arc::new(crate::scene_ir::build_xclip_index(&xr.doc)),
                     anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
                     lt_by_handle: Arc::new(child_lt_h),
+                    linked_mtext_col_widths: Arc::new(
+                        super::text_layout::collect_linked_mtext_column_widths(&xr.doc),
+                    ),
                     complex_linetypes: Arc::new(child_complex_lt),
                     proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
                     children,
@@ -1289,6 +1295,7 @@ struct RichBuildCtx<'a> {
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
     anno_active_scale_name: String,
     lt_by_handle: Arc<HashMap<Handle, String>>,
+    linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     merged_linetypes: HashMap<String, Vec<f64>>,
     in_xref: bool,
@@ -1386,6 +1393,75 @@ struct WalkCtx<'a> {
     parent_layer: &'a str,
     clip_id: Option<u32>,
     depth: usize,
+}
+
+fn layout_custom_text_span(
+    font: Option<&crate::lazy_font::LazyFont>,
+    span: &crate::protocol::CustomTextSpan,
+    metrics: ([f64; 2], f64, f64),
+    raw: &str,
+) -> (Vec<String>, [f64; 2], f32, f64) {
+    let ([wx, wy], mat_scale, height_world) = metrics;
+    let wf = span
+        .width_factor
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or(0.85);
+    let lines: Vec<String> = match span.wrap_width.filter(|w| w.is_finite() && *w > 0.0) {
+        Some(wrap_w) => crate::rich_ir::text_layout::wrap_lines_with_font(
+            font,
+            raw,
+            (wrap_w * mat_scale) / height_world,
+            wf,
+        ),
+        None => raw
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect(),
+    };
+    let non_empty_count = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
+    let is_wrapped = span.wrap_width.is_some() && non_empty_count > 1;
+    let default_step = span
+        .line_step
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| s * mat_scale)
+        .unwrap_or_else(|| {
+            if is_wrapped {
+                height_world * 1.35
+            } else {
+                height_world * 1.5
+            }
+        });
+    let line_step = if is_wrapped {
+        match span.box_height.filter(|bh| bh.is_finite() && *bh > 0.0) {
+            Some(bh) => {
+                let bh_world = bh * mat_scale;
+                if bh_world > height_world
+                    && (non_empty_count - 1) as f64 * default_step + height_world > bh_world
+                {
+                    ((bh_world - height_world) / (non_empty_count - 1) as f64).max(height_world)
+                } else {
+                    default_step
+                }
+            }
+            None => default_step,
+        }
+    } else {
+        default_step
+    };
+    if is_wrapped {
+        let wrap_w_world = span.wrap_width.unwrap_or(0.0) * mat_scale;
+        let rot = span.rotation_rad;
+        let (tx, ty) = (rot.cos(), rot.sin());
+        let (nx, ny) = (rot.sin(), -rot.cos());
+        let left_shift = f64::from(span.align_x) * wrap_w_world;
+        let top_shift =
+            (1.0 - f64::from(span.align_y)) * ((non_empty_count - 1) as f64) * line_step;
+        let bx = wx - left_shift * tx - top_shift * nx;
+        let by = wy - left_shift * ty - top_shift * ny;
+        (lines, [bx, by], 0.0_f32, line_step)
+    } else {
+        (lines, [wx, wy], span.align_x, line_step)
+    }
 }
 
 impl<'a> RichBuildCtx<'a> {
@@ -2122,38 +2198,220 @@ impl<'a> RichBuildCtx<'a> {
     fn emit_tarch_dxf_fallback(
         &mut self,
         e: &EntityType,
-        mat: &SceneMat2D,
-        style_id: StyleId,
-        clip_id: Option<u32>,
-    ) -> bool {
+        ctx: &CustomEmitCtx,
+    ) -> (bool, bool) {
         use crate::protocol::decode_single_tarch_dxf_entity_scaled;
         let Some(dec) = decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale) else {
-            return false;
+            return (false, false);
         };
+        let renderable = dec.renderable(self.doc.header.dim_scale, self.is_paper_space);
+        if !renderable.strokes.is_empty() || !renderable.texts.is_empty() {
+            return self.emit_renderable_tarch(&dec, renderable, ctx);
+        }
+        if let Some(chain) = dec.dimension_chain() {
+            let res = self.emit_custom_dim_chain(&dec, &chain, ctx);
+            if res.0 || res.1 {
+                return res;
+            }
+        }
         if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+            return self.emit_custom_text_fallback(e, &dec, ctx);
+        }
+        if self.text_only || ctx.skip_strokes {
+            return (false, false);
+        }
+        if !dec.detail_polylines.is_empty()
+            && self.emit_detail_polylines(&dec.detail_polylines, &ctx.mat, ctx.style_id, ctx.clip_id)
+        {
+            return (true, false);
+        }
+        if self.emit_custom_outline(&dec, &ctx.mat, ctx.style_id, ctx.clip_id) {
+            return (true, false);
+        }
+        if !ctx.skip_texts {
+            self.skip_entity(e, "missing_custom_geometry");
+        }
+        (false, false)
+    }
+
+    fn emit_renderable_tarch(
+        &mut self,
+        dec: &crate::protocol::TarchDecodedEntity,
+        renderable: crate::protocol::DecodedCustomRenderable,
+        ctx: &CustomEmitCtx,
+    ) -> (bool, bool) {
+        let mut emitted_strokes = false;
+        let mut emitted_texts = false;
+        let mat_scale = ctx.mat.scale_est();
+        if !self.text_only && !ctx.skip_strokes {
+            for stroke in renderable.strokes {
+                if stroke.points.len() < 2 {
+                    continue;
+                }
+                let pts: Vec<[f64; 2]> = stroke
+                    .points
+                    .iter()
+                    .filter_map(|&[x, y]| {
+                        let (wx, wy) = ctx.mat.apply(x, y);
+                        (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+                    })
+                    .collect();
+                if pts.len() < 2 {
+                    continue;
+                }
+                let constant_width_world =
+                    if stroke.constant_width_world.is_finite() && stroke.constant_width_world > 0.0
+                    {
+                        stroke.constant_width_world * mat_scale
+                    } else {
+                        0.0
+                    };
+                self.primitives.push(RichPrimitive::StrokePolyline {
+                    pts,
+                    closed: stroke.closed,
+                    style: ctx.style_id,
+                    width_mul: stroke.width_mul,
+                    constant_width_world,
+                    force_solid: stroke.force_solid,
+                    explicit_dash_px: None,
+                    clip_id: ctx.clip_id,
+                });
+                emitted_strokes = true;
+            }
+        }
+        if !ctx.skip_texts {
+            let is_dim = dec.dimension_chain().is_some()
+                || matches!(dec.kind, crate::protocol::TarchEntityKind::Dimension);
+            let is_text_kind = matches!(dec.kind, crate::protocol::TarchEntityKind::Text);
+            let multi_grp = if is_text_kind && renderable.texts.len() > 1 {
+                self.next_label_group = self.next_label_group.wrapping_add(1);
+                Some(self.next_label_group)
+            } else {
+                None
+            };
+            let mut first_in_multi_grp = true;
+            for span in renderable.texts {
+                let raw = span.text.trim_end();
+                if raw.is_empty()
+                    || self
+                        .proxy_banners
+                        .is_proxy_banner(raw.trim(), &dec.dxf_class)
+                    || !span.anchor[0].is_finite()
+                    || !span.anchor[1].is_finite()
+                    || !span.height.is_finite()
+                    || span.height <= 0.0
+                {
+                    continue;
+                }
+                let (wx, wy) = ctx.mat.apply(span.anchor[0], span.anchor[1]);
+                if !wx.is_finite() || !wy.is_finite() {
+                    continue;
+                }
+                let height_world = span.height * mat_scale;
+                let base_rot = effective_text_rot(span.rotation_rad, 1.0, &ctx.mat);
+                let rotation_rad = if is_dim {
+                    crate::protocol::upright_rotation_rad(base_rot)
+                } else {
+                    base_rot
+                };
+                let (lines, [base_wx, base_wy], eff_align_x, line_step) =
+                    layout_custom_text_span(self.layout_font, &span, ([wx, wy], mat_scale, height_world), raw);
+                let non_empty_count = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
+                let span_grp = if multi_grp.is_some() {
+                    multi_grp
+                } else if non_empty_count > 1 {
+                    self.next_label_group = self.next_label_group.wrapping_add(1);
+                    Some(self.next_label_group)
+                } else {
+                    None
+                };
+                let mut first_in_span = true;
+                let mut emitted_idx = 0usize;
+                for line in &lines {
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let is_grp_head = if multi_grp.is_some() {
+                        first_in_multi_grp
+                    } else {
+                        span_grp.is_some() && first_in_span
+                    };
+                    let group_full_text = is_grp_head.then(|| {
+                        if multi_grp.is_some() {
+                            dec.label.clone().unwrap_or_else(|| raw.to_string())
+                        } else {
+                            raw.to_string()
+                        }
+                    });
+                    let eff_wf = span
+                        .width_factor
+                        .filter(|w| w.is_finite() && *w > 0.0)
+                        .unwrap_or(0.85);
+                    let (nx, ny) = (rotation_rad.sin(), -rotation_rad.cos());
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                        crate::rich_ir::PositionedTextData {
+                            text: line.to_string(),
+                            anchor_world: [
+                                base_wx + emitted_idx as f64 * line_step * nx,
+                                base_wy + emitted_idx as f64 * line_step * ny,
+                            ],
+                            height_world,
+                            width_factor: eff_wf,
+                            rotation_rad,
+                            align_x: eff_align_x,
+                            align_y: span.align_y,
+                            underlined: false,
+                            primary_font: String::new(),
+                            big_font: String::new(),
+                            etype: "TEXT",
+                            handle: Some(dec.handle.clone()),
+                            is_label: true,
+                            label_group: span_grp,
+                            group_full_text,
+                            group_anchor_world: is_grp_head.then_some([base_wx, base_wy]),
+                            style: ctx.style_id,
+                            clip_id: ctx.clip_id,
+                        },
+                    )));
+                    emitted_texts = true;
+                    emitted_idx += 1;
+                    first_in_span = false;
+                    first_in_multi_grp = false;
+                }
+            }
+        }
+        (emitted_strokes, emitted_texts)
+    }
+
+    fn emit_custom_text_fallback(
+        &mut self,
+        e: &EntityType,
+        dec: &crate::protocol::TarchDecodedEntity,
+        ctx: &CustomEmitCtx,
+    ) -> (bool, bool) {
+        let mut emitted_texts = false;
+        let mut emitted_strokes = false;
+        if !ctx.skip_texts {
             let Some(center) = dec.center else {
                 self.skip_entity(e, "missing_custom_text_anchor");
-                return false;
+                return (false, false);
             };
             let Some(text) = dec.label.as_ref().filter(|s| !s.trim().is_empty()) else {
                 self.skip_entity(e, "missing_custom_text_value");
-                return false;
+                return (false, false);
             };
-            let base_h = dec.height.filter(|v| v.is_finite() && *v > 0.0);
-            let Some(base_h) = base_h else {
+            let Some(base_h) = dec.height.filter(|v| v.is_finite() && *v > 0.0) else {
                 self.skip_entity(e, "missing_custom_text_height");
-                return false;
+                return (false, false);
             };
-            let (wx, wy) = mat.apply(center[0], center[1]);
-            // Multi-line callouts (T20 multileader joins payload lines with '\n'):
-            // the glyph drawing loop is single-line only, so emit one positioned
-            // text per line stacked downward at 1.5x the text height.
+            let (wx, wy) = ctx.mat.apply(center[0], center[1]);
             let height_world = self.resolve_custom_text_height_world(
                 base_h,
                 dec.object_scale,
                 dec.object_scale_source.as_deref(),
-                mat.scale_est(),
-                clip_id,
+                ctx.mat.scale_est(),
+                ctx.clip_id,
             );
             let line_step = height_world * 1.5;
             let lines: Vec<&str> = text.split('\n').collect();
@@ -2164,10 +2422,9 @@ impl<'a> RichBuildCtx<'a> {
             } else {
                 None
             };
-            let mut emitted = false;
             let mut first_emitted = false;
             let text_rot_rad =
-                effective_text_rot(dec.rotation_deg.unwrap_or(0.0).to_radians(), 1.0, mat);
+                effective_text_rot(dec.rotation_deg.unwrap_or(0.0).to_radians(), 1.0, &ctx.mat);
             for (line_idx, line) in lines.iter().enumerate() {
                 let line = line.trim_end();
                 if line.is_empty() {
@@ -2192,87 +2449,65 @@ impl<'a> RichBuildCtx<'a> {
                         label_group: grp,
                         group_full_text: first.then(|| text.clone()),
                         group_anchor_world: first.then_some([wx, wy]),
-                        style: style_id,
-                        clip_id,
+                        style: ctx.style_id,
+                        clip_id: ctx.clip_id,
                     },
                 )));
-                emitted = true;
+                emitted_texts = true;
                 first_emitted = true;
             }
-            // Text-like custom entities can also carry a connector polyline in
-            // their decoded point sequence (callout leaders). Draw it under the
-            // text so the annotation reads as a leadered label rather than
-            // floating text.
-            if !self.text_only && dec.points.len() >= 2 {
-                let pts: Vec<[f64; 2]> = dec
-                    .points
-                    .iter()
-                    .map(|&[x, y]| {
-                        let (wx2, wy2) = mat.apply(x, y);
-                        [wx2, wy2]
-                    })
-                    .collect();
-                self.primitives.push(RichPrimitive::StrokePolyline {
-                    pts,
-                    closed: false,
-                    style: style_id,
-                    width_mul: 1.0,
-                    constant_width_world: 0.0,
-                    force_solid: false,
-                    explicit_dash_px: None,
-                    clip_id,
-                });
-            }
-            return emitted;
         }
-        if let Some(chain) = dec.dimension_chain() {
-            if self.emit_custom_dim_chain(&dec, &chain, mat, style_id, clip_id) {
-                return true;
-            }
+        if !self.text_only && !ctx.skip_strokes && dec.points.len() >= 2 {
+            let pts: Vec<[f64; 2]> = dec
+                .points
+                .iter()
+                .map(|&[x, y]| {
+                    let (wx2, wy2) = ctx.mat.apply(x, y);
+                    [wx2, wy2]
+                })
+                .collect();
+            self.primitives.push(RichPrimitive::StrokePolyline {
+                pts,
+                closed: false,
+                style: ctx.style_id,
+                width_mul: 1.0,
+                constant_width_world: 0.0,
+                force_solid: false,
+                explicit_dash_px: None,
+                clip_id: ctx.clip_id,
+            });
+            emitted_strokes = true;
         }
-        if self.text_only {
-            return false;
-        }
-        if !dec.detail_polylines.is_empty()
-            && self.emit_detail_polylines(&dec.detail_polylines, mat, style_id, clip_id)
-        {
-            return true;
-        }
-        if self.emit_custom_outline(&dec, mat, style_id, clip_id) {
-            return true;
-        }
-        self.skip_entity(e, "missing_custom_geometry");
-        false
+        (emitted_strokes, emitted_texts)
     }
 
     fn emit_custom_dim_chain(
         &mut self,
         dec: &crate::protocol::TarchDecodedEntity,
         chain: &crate::protocol::DimensionChainGeometry,
-        mat: &SceneMat2D,
-        style_id: StyleId,
-        clip_id: Option<u32>,
-    ) -> bool {
+        ctx: &CustomEmitCtx,
+    ) -> (bool, bool) {
         let n = chain.dimline.len();
         if n < 2 {
-            return false;
+            return (false, false);
         }
-        let mut emitted = false;
-        if !self.text_only {
+        let mut emitted_strokes = false;
+        let mut emitted_texts = false;
+        if !self.text_only && !ctx.skip_strokes {
             let to_world = |p: [f64; 2]| {
-                let (wx, wy) = mat.apply(p[0], p[1]);
+                let (wx, wy) = ctx.mat.apply(p[0], p[1]);
                 [wx, wy]
             };
             let mut push_line = |a: [f64; 2], b: [f64; 2]| {
                 self.primitives.push(RichPrimitive::StrokePolyline {
                     pts: vec![to_world(a), to_world(b)],
                     closed: false,
-                    style: style_id,
+                    style: ctx.style_id,
                     width_mul: 1.0,
                     constant_width_world: 0.0,
                     force_solid: false,
                     explicit_dash_px: None,
-                    clip_id,
+                    clip_id: ctx.clip_id,
                 });
             };
             push_line(chain.dimline[0], chain.dimline[n - 1]);
@@ -2283,41 +2518,45 @@ impl<'a> RichBuildCtx<'a> {
                     push_line(*m, *d);
                 }
             }
-            emitted = true;
+            emitted_strokes = true;
         }
-        let height_world = self.resolve_custom_dim_label_height_world(
-            chain.label_height,
-            mat.scale_est(),
-            clip_id,
-        );
-        let dir = dec.direction_rad.unwrap_or(0.0);
-        for (mid, content) in &chain.labels {
-            let (wx, wy) = mat.apply(mid[0], mid[1]);
-            self.primitives.push(RichPrimitive::PositionedText(Box::new(
-                crate::rich_ir::PositionedTextData {
-                    text: content.clone(),
-                    anchor_world: [wx, wy],
-                    height_world,
-                    width_factor: 0.85,
-                    rotation_rad: dir,
-                    align_x: 0.5,
-                    align_y: -0.2,
-                    underlined: false,
-                    primary_font: String::new(),
-                    big_font: String::new(),
-                    etype: "TEXT",
-                    handle: Some(dec.handle.clone()),
-                    is_label: true,
-                    label_group: None,
-                    group_full_text: None,
-                    group_anchor_world: None,
-                    style: style_id,
-                    clip_id,
-                },
-            )));
-            emitted = true;
+        if !ctx.skip_texts {
+            let height_world = self.resolve_custom_dim_label_height_world(
+                chain.label_height,
+                ctx.mat.scale_est(),
+                ctx.clip_id,
+            );
+            let base_rot =
+                effective_text_rot(dec.direction_rad.unwrap_or(0.0), 1.0, &ctx.mat);
+            let dir = crate::protocol::upright_rotation_rad(base_rot);
+            for (mid, content) in &chain.labels {
+                let (wx, wy) = ctx.mat.apply(mid[0], mid[1]);
+                self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                    crate::rich_ir::PositionedTextData {
+                        text: content.clone(),
+                        anchor_world: [wx, wy],
+                        height_world,
+                        width_factor: 0.85,
+                        rotation_rad: dir,
+                        align_x: 0.5,
+                        align_y: -0.2,
+                        underlined: false,
+                        primary_font: String::new(),
+                        big_font: String::new(),
+                        etype: "TEXT",
+                        handle: Some(dec.handle.clone()),
+                        is_label: true,
+                        label_group: None,
+                        group_full_text: None,
+                        group_anchor_world: None,
+                        style: ctx.style_id,
+                        clip_id: ctx.clip_id,
+                    },
+                )));
+                emitted_texts = true;
+            }
         }
-        emitted
+        (emitted_strokes, emitted_texts)
     }
 
     fn emit_custom_outline(
@@ -2349,11 +2588,12 @@ impl<'a> RichBuildCtx<'a> {
         mat: SceneMat2D,
         style_id: StyleId,
         clip_id: Option<u32>,
-    ) -> bool {
+    ) -> (bool, bool) {
         if pf.is_placeholder || (pf.polylines.is_empty() && pf.texts.is_empty()) {
-            return false;
+            return (false, false);
         }
-        let mut emitted = false;
+        let mut emitted_strokes = false;
+        let mut emitted_texts = false;
         if !self.text_only {
             for poly in &pf.polylines {
                 if poly.len() >= 2 {
@@ -2374,7 +2614,7 @@ impl<'a> RichBuildCtx<'a> {
                         explicit_dash_px: None,
                         clip_id,
                     });
-                    emitted = true;
+                    emitted_strokes = true;
                 }
             }
         }
@@ -2414,9 +2654,9 @@ impl<'a> RichBuildCtx<'a> {
                     clip_id,
                 },
             )));
-            emitted = true;
+            emitted_texts = true;
         }
-        emitted
+        (emitted_strokes, emitted_texts)
     }
 
     fn emit_proxy_placeholder_bounds(
@@ -2552,6 +2792,10 @@ impl<'a> RichBuildCtx<'a> {
                 let old_ts_fonts =
                     std::mem::replace(&mut self.text_style_fonts, Arc::clone(&prep.text_style_fonts));
                 let old_lt_h = std::mem::replace(&mut self.lt_by_handle, Arc::clone(&prep.lt_by_handle));
+                let old_linked_col_w = std::mem::replace(
+                    &mut self.linked_mtext_col_widths,
+                    Arc::clone(&prep.linked_mtext_col_widths),
+                );
                 let old_complex_lt =
                     std::mem::replace(&mut self.complex_linetypes, Arc::clone(&prep.complex_linetypes));
                 let old_xref_map = std::mem::replace(&mut self.xref_map, Arc::clone(&prep.children));
@@ -2604,6 +2848,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.text_styles = old_ts;
                 self.text_style_fonts = old_ts_fonts;
                 self.lt_by_handle = old_lt_h;
+                self.linked_mtext_col_widths = old_linked_col_w;
                 self.complex_linetypes = old_complex_lt;
                 self.xref_map = old_xref_map;
                 self.xclip_index = old_xclip_index;
@@ -4189,7 +4434,11 @@ impl<'a> RichBuildCtx<'a> {
                 let (base_wf, base_h) =
                     resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
                 let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
-                let layout = super::text_layout::layout(m, &decoded, base_h, base_wf, self.layout_font);
+                let opts = super::text_layout::LayoutOpts::new(
+                    self.layout_font,
+                    self.linked_mtext_col_widths.get(&m.common.handle).copied(),
+                );
+                let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
                 if layout.incomplete {
                     self.note_unsupported("MTEXT_RUN_LIMIT");
                     return self.skip_entity(e, "mtext_run_limit");
@@ -5217,14 +5466,22 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::Extended(_) | EntityType::Unknown(_) => {
-                // Dual-track contract: prefer real non-placeholder AcGi proxy graphics first;
-                // fall back to deterministic custom-entity decoders only when no real proxy
-                // graphics were emitted, and render placeholder bounds strictly last.
+                // Dual-track contract: prefer real non-placeholder AcGi proxy graphics per
+                // channel (strokes vs texts independently) so partial proxy polylines never
+                // suppress decoded texts and real proxy strokes are never double-drawn.
                 let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &self.decode_ctx);
-                let emitted_proxy = pf
-                    .as_ref()
-                    .is_some_and(|p| self.emit_proxy_real_graphics(p, mat, style_id, clip_id));
-                if !emitted_proxy && !self.emit_tarch_dxf_fallback(e, &mat, style_id, clip_id) {
+                let (proxy_strokes, proxy_texts) = pf.as_ref().map_or((false, false), |p| {
+                    self.emit_proxy_real_graphics(p, mat, style_id, clip_id)
+                });
+                let custom_ctx = CustomEmitCtx {
+                    mat,
+                    style_id,
+                    clip_id,
+                    skip_strokes: proxy_strokes,
+                    skip_texts: proxy_texts,
+                };
+                let (dec_strokes, dec_texts) = self.emit_tarch_dxf_fallback(e, &custom_ctx);
+                if !proxy_strokes && !proxy_texts && !dec_strokes && !dec_texts {
                     if let Some(p) = pf.as_ref() {
                         self.emit_proxy_placeholder_bounds(p, mat, eff_layer, clip_id);
                     }
@@ -5240,6 +5497,14 @@ impl<'a> RichBuildCtx<'a> {
 
 /// Shared resolved per-entity context passed from `RichBuilder::emit_entity` to entity-cluster
 /// emitters so the dispatcher stays concise without re-resolving style/transform state.
+struct CustomEmitCtx {
+    mat: SceneMat2D,
+    style_id: StyleId,
+    clip_id: Option<u32>,
+    skip_strokes: bool,
+    skip_texts: bool,
+}
+
 struct EmitCtx<'b> {
     e: &'b EntityType,
     c: &'b acadrust::entities::EntityCommon,
@@ -5303,12 +5568,7 @@ fn normalize_layout<'a>(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (mut linetypes, lt_by_handle) = build_linetype_tables(doc);
-    let complex_linetypes: HashMap<String, &LineType> = doc
-        .line_types
-        .iter()
-        .filter(|lt| linetype::is_complex_linetype(lt))
-        .map(|lt| (lt.name.to_ascii_lowercase(), lt))
-        .collect();
+    let complex_linetypes = build_complex_linetype_map(doc);
     let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
     let mut next_prep_id = 1usize;
     let xref_map = PreparedRichXref::build_map(
@@ -5344,6 +5604,7 @@ fn normalize_layout<'a>(
         xclip_index: Arc::new(prepared.xclip_index.clone()),
         anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
         lt_by_handle: Arc::new(lt_by_handle),
+        linked_mtext_col_widths: Arc::new(super::text_layout::collect_linked_mtext_column_widths(doc)),
         complex_linetypes: Arc::new(complex_linetypes),
         merged_linetypes: linetypes,
         in_xref: false,
@@ -5972,6 +6233,7 @@ struct SavedRichXrefCtx<'a> {
     text_styles: Arc<HashMap<String, (f64, f64)>>,
     text_style_fonts: Arc<HashMap<String, (String, String)>>,
     lt_by_handle: Arc<HashMap<Handle, String>>,
+    linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     xref_map: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
@@ -6097,6 +6359,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 &mut self.ctx.lt_by_handle,
                 Arc::clone(&prep.lt_by_handle),
             ),
+            linked_mtext_col_widths: std::mem::replace(
+                &mut self.ctx.linked_mtext_col_widths,
+                Arc::clone(&prep.linked_mtext_col_widths),
+            ),
             complex_linetypes: std::mem::replace(
                 &mut self.ctx.complex_linetypes,
                 Arc::clone(&prep.complex_linetypes),
@@ -6137,6 +6403,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
         self.ctx.text_styles = saved.text_styles;
         self.ctx.text_style_fonts = saved.text_style_fonts;
         self.ctx.lt_by_handle = saved.lt_by_handle;
+        self.ctx.linked_mtext_col_widths = saved.linked_mtext_col_widths;
         self.ctx.complex_linetypes = saved.complex_linetypes;
         self.ctx.xref_map = saved.xref_map;
         self.ctx.xclip_index = saved.xclip_index;
@@ -6332,4 +6599,236 @@ pub fn build_rich_scene_ir(
     let prepared = PreparedLayout::prepare(doc, parent_path, layout_arg, auto_rotate, false)?;
     let opts = RichBuildOptions::default();
     Ok(build_rich_scene_ir_prepared(doc, parent_path, &prepared, &opts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        CustomStroke, CustomTextSpan, DecodedCustomRenderable, TarchDecodedEntity, TarchEntityKind,
+    };
+
+    #[test]
+    fn dimension_chain_180_deg_text_emits_upright() {
+        let doc = CadDocument::new();
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let parent_path = Path::new("test.dxf");
+        let layer_states = Arc::new(build_layer_states(&doc));
+        let sort_index = Arc::new(SortOrderIndex::build(&doc));
+        let text_styles = Arc::new(build_text_style_map(&doc));
+        let text_style_fonts = Arc::new(build_text_style_font_map(&doc));
+        let xref_map = Arc::new(HashMap::new());
+        let xclip_index = Arc::new(crate::scene_ir::build_xclip_index(&doc));
+        let mut ctx = RichBuildCtx {
+            curves: Default::default(),
+            doc: &doc,
+            decode_ctx,
+            parent_path,
+            layer_states,
+            sort_index,
+            text_styles,
+            text_style_fonts,
+            xref_map,
+            xclip_index,
+            anno_active_scale_name: String::new(),
+            lt_by_handle: Arc::new(HashMap::new()),
+            linked_mtext_col_widths: Arc::new(HashMap::new()),
+            complex_linetypes: Arc::new(HashMap::new()),
+            merged_linetypes: HashMap::new(),
+            in_xref: false,
+            is_paper_space: false,
+            shx_reg: None,
+            layout_font: None,
+            global_lt_scale: 1.0,
+            vp_lt_scale: 1.0,
+            vp_frozen_layers: HashSet::new(),
+            vp_layer_overrides: HashMap::new(),
+            parent_alpha: 255,
+            layer_filter: None,
+            raster_cache: HashMap::new(),
+            proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&doc),
+            px_per_unit: 1.0,
+            view_span_world: 1000.0,
+            subpixel_cull: false,
+            mega_guard: false,
+            text_only: false,
+            expand_complex_linetypes: false,
+            generate_hatch_patterns: false,
+            decode_rasters: false,
+            include_nonplot: true,
+            skip_acis_wireframe: false,
+            shaded_3d_handles: None,
+            styles: StyleTable::new(),
+            clips: Vec::new(),
+            primitives: Vec::new(),
+            origins: Default::default(),
+            track_origins: false,
+            origin_path: 0,
+            trace_path: Vec::new(),
+            next_label_group: 0,
+            viewport_rendered: false,
+            unsupported_count: 0,
+            unsupported_kinds: Vec::new(),
+            complex_linetype_texts: 0,
+            exploded_fallbacks: 0,
+            raster_quads: 0,
+            nonrect_vpclips: 0,
+            depth_truncated_count: 0,
+            cycle_refs_count: 0,
+            hidden_layer_entity_count: 0,
+            hidden_by_layer: std::collections::BTreeMap::new(),
+            hatch_segments_total: 0,
+            raster_decoded_bytes: 0,
+        };
+        let dec = TarchDecodedEntity {
+            handle: "2B".to_string(),
+            dxf_class: "TCH_DIMENSION2".to_string(),
+            kind: TarchEntityKind::Dimension,
+            layer: "0".to_string(),
+            has_proxy_graphics: false,
+            decoded_from: "test",
+            experimental_heuristic: false,
+            start: Some([0.0, 0.0]),
+            end: None,
+            center: None,
+            width: None,
+            height: Some(300.0),
+            thickness: None,
+            rotation_deg: None,
+            label: None,
+            properties: Default::default(),
+            text_items: Vec::new(),
+            points: Vec::new(),
+            direction_rad: Some(std::f64::consts::PI),
+            dimline_offset: Some(300.0),
+            measurements: vec![1200.0],
+            measurement_labels: Vec::new(),
+            object_scale: None,
+            object_scale_source: None,
+            dimline_offset_unavailable_reason: None,
+            detail_polylines: Vec::new(),
+            extra_texts: Vec::new(),
+            dimension_run_unavailable_reason: None,
+        };
+        let custom_ctx = CustomEmitCtx {
+            mat: SceneMat2D::identity(),
+            style_id: StyleId(0),
+            clip_id: None,
+            skip_strokes: false,
+            skip_texts: false,
+        };
+        let chain = dec.dimension_chain().expect("dimension chain");
+        let (strokes_ok, texts_ok) = ctx.emit_custom_dim_chain(&dec, &chain, &custom_ctx);
+        assert!(strokes_ok && texts_ok);
+
+        let renderable = DecodedCustomRenderable {
+            strokes: vec![CustomStroke {
+                points: vec![[0.0, -300.0], [-1200.0, -300.0]],
+                closed: false,
+                width_mul: 1.0,
+                constant_width_world: 0.0,
+                force_solid: false,
+            }],
+            texts: vec![CustomTextSpan {
+                text: "1200".to_string(),
+                anchor: [-600.0, -300.0],
+                height: 300.0,
+                rotation_rad: std::f64::consts::PI,
+                align_x: 0.5,
+                align_y: -0.2,
+                wrap_width: None,
+                box_height: None,
+                line_step: None,
+                width_factor: None,
+            }],
+        };
+        let (r_strokes, r_texts) = ctx.emit_renderable_tarch(&dec, renderable, &custom_ctx);
+        assert!(r_strokes && r_texts);
+
+        let text_rots: Vec<f64> = ctx
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                RichPrimitive::PositionedText(t) => Some(t.rotation_rad),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_rots.len(), 2);
+        for rot in text_rots {
+            assert!(rot.abs() < 1e-12, "expected upright rotation 0.0, got {rot}");
+        }
+    }
+
+    #[test]
+    fn layout_custom_text_span_wraps_font_metrics_ascii_words_and_box_height() {
+        use crate::protocol::CustomTextSpan;
+        let full = "绿色建筑设计专篇长文本测试换行内容必须控制在列宽内部";
+        let span = CustomTextSpan {
+            text: full.to_string(),
+            anchor: [50.0, 960.0],
+            height: 10.0,
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.5,
+            wrap_width: Some(90.0),
+            box_height: Some(80.0),
+            line_step: None,
+            width_factor: None,
+        };
+        // With width_factor=0.85, 90 / (10 * 0.85) = 10.58 => 10 CJK chars/line => 10+10+6 = 3 lines.
+        let (lines, [bx, _by], ax, step) =
+            layout_custom_text_span(None, &span, ([50.0, 960.0], 1.0, 10.0), full);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].chars().count(), 10);
+        assert_eq!(lines[1].chars().count(), 10);
+        assert_eq!(lines[2].chars().count(), 6);
+        assert_eq!(ax, 0.0);
+        assert!((bx - 5.0).abs() < 1e-6);
+        assert!((step - 13.5).abs() < 1e-6);
+
+        // Tight box_height compresses line pitch smoothly down toward 1.0 * height.
+        let mut tight = span.clone();
+        tight.box_height = Some(30.0);
+        let (_, _, _, tight_step) =
+            layout_custom_text_span(None, &tight, ([50.0, 960.0], 1.0, 10.0), full);
+        assert!((tight_step - 10.0).abs() < 1e-6);
+
+        // ASCII word boundary stays intact when moving token to next line fits.
+        let ascii = "GB55015-2021 DB37/5155";
+        let wlines = crate::rich_ir::text_layout::wrap_lines_with_font(None, ascii, 8.0, 0.85);
+        assert_eq!(wlines, vec!["GB55015-2021", "DB37/5155"]);
+
+        // Single-line cell keeps original centered anchor and align_x.
+        let short = CustomTextSpan {
+            text: "短文本".to_string(),
+            wrap_width: Some(90.0),
+            ..span.clone()
+        };
+        let (slines, spt, sax, _) =
+            layout_custom_text_span(None, &short, ([50.0, 900.0], 1.0, 10.0), "短文本");
+        assert_eq!(slines, vec!["短文本"]);
+        assert_eq!(spt, [50.0, 900.0]);
+        assert_eq!(sax, 0.5);
+
+        // Top-left TCH_MTEXT keeps top anchor pinned and honors explicit line_step + width_factor.
+        let mtext = CustomTextSpan {
+            text: full.to_string(),
+            anchor: [10.0, 200.0],
+            height: 10.0,
+            rotation_rad: 0.0,
+            align_x: 0.0,
+            align_y: 1.0,
+            wrap_width: Some(90.0),
+            box_height: None,
+            line_step: Some(15.5),
+            width_factor: Some(0.7),
+        };
+        let (mlines, mpt, max, mstep) =
+            layout_custom_text_span(None, &mtext, ([10.0, 200.0], 1.0, 10.0), full);
+        assert_eq!(mlines.len(), 3);
+        assert_eq!(mlines[0].chars().count(), 12); // 90 / (10 * 0.7) = 12.85 => 12 CJK chars/line
+        assert_eq!(mpt, [10.0, 200.0]);
+        assert_eq!(max, 0.0);
+        assert!((mstep - 15.5).abs() < 1e-6);
+    }
 }

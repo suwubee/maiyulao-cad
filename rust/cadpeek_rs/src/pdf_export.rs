@@ -21,7 +21,7 @@ use crate::rich_ir::{
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
-    build_layer_states, collect_layouts, entity_is_visible, layout_entities,
+    build_layer_states, collect_layouts, entity_blocks_container, entity_is_visible, layout_entities,
     resolve_active_layout, rot_xy,
 };
 use acadrust::CadDocument;
@@ -84,6 +84,9 @@ pub struct PdfExportOutcome {
     pub bbox: Option<[f64; 4]>,
     pub pages: Vec<PdfPageInfo>,
     pub total_pages: usize,
+    /// Sheets that `--layout all` left out, because they have no visible content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_layouts: Vec<String>,
     pub size_kb: f64,
     pub doc_cache_hit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -292,6 +295,7 @@ pub struct PdfExportOpts<'a> {
     pub layers: Option<&'a [String]>,
     pub physical: bool,
     pub stb_layers: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
 }
 
 struct PdfEmitterInit<'a> {
@@ -317,6 +321,7 @@ struct PdfPageRenderCtx<'a, 'doc> {
     revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
     layer_filter: Option<&'a std::collections::HashSet<String>>,
     plot: Option<&'a Plot>,
+    shx_dir: Option<&'a str>,
 }
 
 impl<'a, 'b> PdfEmitter<'a, 'b> {
@@ -1442,6 +1447,15 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     }
 }
 
+/// An unused sheet still has its own viewport. An INSERT on an OFF layer can show its children.
+fn shows_only_viewports(ents: &[&acadrust::EntityType], states: &HashMap<String, crate::LayerState>) -> bool {
+    ents.iter().all(|e| match e {
+        acadrust::EntityType::Viewport(_) => true,
+        _ if cad_kernel::as_insert(e).is_some() => entity_blocks_container(e, states),
+        _ => !entity_is_visible(e, states),
+    })
+}
+
 fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
     for state in states.values_mut() {
         state.visible &= state.plottable;
@@ -1467,6 +1481,7 @@ fn render_prepared_into_pdf_doc(
         revcloud_boxes,
         layer_filter,
         plot,
+        shx_dir,
     } = ctx;
     let target_bbox = if let Some((x0, y0, x1, y1)) = bbox_opt {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
@@ -1500,7 +1515,7 @@ fn render_prepared_into_pdf_doc(
         expand_complex_linetypes: true,
         generate_hatch_patterns: true,
         decode_rasters: true,
-        shx_dir: None,
+        shx_dir: shx_dir.map(String::from),
         layer_filter: layer_filter.cloned(),
         include_nonplot: false,
         skip_acis_wireframe: false,
@@ -1510,11 +1525,15 @@ fn render_prepared_into_pdf_doc(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
     ir.check_text_layout()?;
+    let shx_reg = crate::shx_font::cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(parent_path),
+    );
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font_scan.map(|(f, _)| f),
         font_scan.map(|(_, s)| s),
-        None,
+        Some(shx_reg.as_ref()),
         None,
     );
 
@@ -1735,6 +1754,7 @@ fn finish_pdf(
         bbox,
         pages,
         total_pages,
+        skipped_layouts: Vec::new(),
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
@@ -1773,6 +1793,7 @@ pub fn export_pdf_impl(
         layers: None,
         physical: false,
         stb_layers: None,
+        shx_dir: None,
     })
 }
 
@@ -1804,6 +1825,7 @@ pub fn export_pdf_options(
         layers,
         physical,
         stb_layers,
+        shx_dir: None,
     })
 }
 
@@ -1822,6 +1844,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
         layers,
         physical,
         stb_layers,
+        shx_dir,
     } = *pdf_opts;
     crate::error_classify::validate_theme(theme_str)?;
     if physical
@@ -1876,6 +1899,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
         .map(|(f, s)| (f.as_ref(), s.as_str()));
     let mut pdf_doc = new_pdf_document(path);
     let mut pages = Vec::new();
+    let mut skipped_layouts = Vec::new();
     let mut pdf_layers = Layers::new(layer_filter.is_some());
 
     if layout_arg.eq_ignore_ascii_case("all") {
@@ -1889,19 +1913,22 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
             if physical && raw_name.eq_ignore_ascii_case("model") {
                 continue;
             }
+            let decoded = decode_ctx.decode_text(&raw_name, "");
             let ents = layout_entities(&doc, br_h);
             if physical
                 && !ents
                     .iter()
                     .any(|e| !matches!(e,acadrust::EntityType::Viewport(v) if v.id==1))
             {
+                skipped_layouts.push(decoded);
                 continue;
             }
             let has_vis = ents.iter().any(|e| entity_is_visible(e, &layer_states));
             if !has_vis {
+                skipped_layouts.push(decoded);
                 continue;
             }
-            let decoded = decode_ctx.decode_text(&raw_name, "");
+            let unused = shows_only_viewports(&ents, &layer_states);
             let prepared = PreparedLayout::prepare_for_block(
                 &doc,
                 path,
@@ -1912,6 +1939,11 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                 auto_rotate,
                 true,
             )?;
+            // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
+            if unused && prepared.smart_bbox.is_none() {
+                skipped_layouts.push(decoded);
+                continue;
+            }
             let info = render_prepared_into_pdf_doc(
                 &mut pdf_doc,
                 PdfPageRenderCtx {
@@ -1928,6 +1960,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                     revcloud_boxes: &[],
                     layer_filter: layer_filter.as_ref(),
                     plot: plot.as_ref(),
+                    shx_dir,
                 },
                 &mut pdf_layers,
             )
@@ -1960,16 +1993,18 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                 revcloud_boxes: &[],
                 layer_filter: layer_filter.as_ref(),
                 plot: plot.as_ref(),
+                shx_dir,
             },
             &mut pdf_layers,
         )?;
         pages.push(info);
     }
 
-    finish_pdf(PdfSource {
+    let outcome = finish_pdf(PdfSource {
         path_str, out_path_str, doc: &doc, probe: &probe, xref_status: &xref_status,
         doc_hit, font_source, degraded_reasons,
-    }, pdf_doc, pages, &pdf_layers)
+    }, pdf_doc, pages, &pdf_layers)?;
+    Ok(PdfExportOutcome { skipped_layouts, ..outcome })
 }
 
 /// Split-frame PDFs use the bounds of each detected sheet, not a single crop.
@@ -2049,6 +2084,7 @@ pub fn export_pdf_frames(
                 revcloud_boxes: &[],
                 layer_filter: None,
                 plot: None,
+                shx_dir: None,
             },
             &mut pdf_layers,
         )?;
@@ -2105,6 +2141,7 @@ pub fn export_diff_redline_pdf(
             revcloud_boxes,
             layer_filter: None,
             plot: None,
+            shx_dir: None,
         },
         &mut pdf_layers,
     )?;
@@ -2128,6 +2165,7 @@ pub fn export_diff_redline_pdf(
         bbox,
         pages: vec![info],
         total_pages: 1,
+        skipped_layouts: Vec::new(),
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
@@ -2185,6 +2223,7 @@ mod tests {
             layers: Some(&layers_list),
             physical: false,
             stb_layers: None,
+            shx_dir: None,
         })
         .unwrap();
         assert!(res.ok && res.total_pages == 1);

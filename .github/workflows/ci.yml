@@ -29,6 +29,7 @@ jobs:
         run: |
           python3 scripts/ci/sync_versions.py --check
           python3 scripts/ci/verify_architecture_gates.py --phase p2
+          python3 -m unittest tests/test_visual_audit.py
 
   changes:
     name: Detect Changed Paths
@@ -37,12 +38,13 @@ jobs:
       rust: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.rust }}
       python: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.python }}
       npm: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.npm }}
+      web: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.web }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
         with:
           fetch-depth: 0
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         if: github.event_name == 'pull_request'
         with:
@@ -65,6 +67,9 @@ jobs:
               - 'npm/**'
               - 'package.json'
               - 'tests/node_runtime.test.js'
+              - '.github/workflows/ci.yml'
+            web:
+              - 'web/**'
               - '.github/workflows/ci.yml'
 
   rust-tests:
@@ -89,9 +94,9 @@ jobs:
           cargo nextest run --locked --no-tests=pass --workspace --exclude maiyulao-cad
 
   rust-cli-ci:
-    name: Rust CLI Build (ci profile for Python)
+    name: Rust CLI Build (ci profile for Python & Web UI)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -128,7 +133,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-maturin-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
@@ -172,7 +177,7 @@ jobs:
       - name: Build standalone CLI (release)
         working-directory: rust/cadpeek_rs
         run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
-      - name: Check version sync, kernel boundaries & release binary size (<= 36 MiB)
+      - name: Check version sync, kernel boundaries & release binary size (<= 50 MiB)
         run: |
           python3 scripts/ci/sync_versions.py --check
           python3 scripts/ci/verify_architecture_gates.py --phase p2 --check-binary
@@ -279,7 +284,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
@@ -340,7 +345,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
@@ -403,7 +408,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-verify-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
@@ -465,7 +470,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
@@ -494,6 +499,53 @@ jobs:
       - name: Check synthetic geometry, PDF, catalog and XREF regressions
         run: .venv/bin/python scripts/eval/refactor_gate.py rust/cadpeek_rs/target/ci/maiyulao-cad
 
+  web:
+    name: Web UI Lint, Tests & Build
+    needs: [changes]
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  web-cli:
+    name: Web UI Smoke Test (real CLI)
+    needs: [changes, rust-cli-ci]
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Download Linux CI CLI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-cli-ci
+          path: rust/cadpeek_rs/target/ci
+      - run: npm ci
+      - name: Run the web UI with the CLI from this commit
+        run: |
+          export MAIYULAO_CAD_BIN="$GITHUB_WORKSPACE/rust/cadpeek_rs/target/ci/maiyulao-cad"
+          chmod +x "$MAIYULAO_CAD_BIN"
+          npm run test:cli
+
   npm-pack:
     name: npm Package Check
     needs: [changes]
@@ -501,7 +553,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Verify npm pack

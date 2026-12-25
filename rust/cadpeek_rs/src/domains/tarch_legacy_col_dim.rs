@@ -27,15 +27,20 @@ use crate::domains::tarch_binary::{
     tessellate_outline, TchBitReader, TchOutline, TchOutlineVertex,
 };
 use crate::domains::tarch_legacy::{read_tdb_empty_markers, read_tdb_empty_markers_masked};
-use crate::domains::tarch_legacy_mleader::open_after_scale;
+use crate::domains::tarch_legacy_mleader::{
+    open_after_scale, LEGACY_TAG_08, T6_BRANCH_OMIT_DATUM,
+};
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use std::collections::BTreeMap;
 
+const LEGACY_TAG_T4: u64 = 0x04;
 const LEGACY_TAG_T5: u64 = 0x02;
 const LEGACY_TAG_T6: u64 = 0x03;
 const LEGACY_TAG_T8: u64 = 0x05;
 const LEGACY_TAG_06: u64 = 0x06;
+const LEGACY_TAG_07: u64 = 0x07;
+const DIM_T4_SUB: u64 = 0x01;
 const OBJECT_SCALE_OFFSET: i64 = 8;
 const COL_T6_HDR74: u64 = 0x20;
 const COL_T6_HDR80: u64 = 0x10;
@@ -111,6 +116,7 @@ fn empty_decoded(
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     }
 }
@@ -165,10 +171,13 @@ pub fn read_t6_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn>
     read_column_polygon(raw, after_scale, COL_T6_Y_OFF - 74)
 }
 
-/// Decode an `AC1018` / `AC1021` `tag == 0x05` `TCH_COLUMN`.
-pub fn read_t8_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn> {
+fn read_t8_layout_column(
+    raw: &[u8],
+    payload_start: i64,
+    expected_tag: u64,
+) -> Option<TchLegacyColumn> {
     let (mut r, tag, _scale) = open_after_scale(raw, payload_start)?;
-    if tag != LEGACY_TAG_T8 {
+    if tag != expected_tag {
         return None;
     }
     let after_scale = r.position;
@@ -178,6 +187,11 @@ pub fn read_t8_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn>
         return None;
     }
     read_column_polygon(raw, after_scale, COL_T8_Y_OFF - 74)
+}
+
+/// Decode an `AC1015` / `AC1018` / `AC1021` `tag == 0x05` `TCH_COLUMN`.
+pub fn read_t8_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn> {
+    read_t8_layout_column(raw, payload_start, LEGACY_TAG_T8)
 }
 
 /// Decode an `AC1018` / `AC1021` `tag == 0x06` `TCH_COLUMN` after an empty `TDBXDATAMAP`.
@@ -295,6 +309,15 @@ fn read_legacy_dimension_for_version(
 ) -> Option<(TchLegacyDimension, u64)> {
     let (mut r, tag, _scale) = open_after_scale(raw, payload_start)?;
     let start_bit = match tag {
+        LEGACY_TAG_T4 => {
+            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+                || r.read_bits(8)? != 0x00
+                || r.read_bits(4)? != DIM_T4_SUB
+            {
+                return None;
+            }
+            r.position
+        }
         LEGACY_TAG_T5 => r.position.checked_add(8)?,
         LEGACY_TAG_T6 => r.position.checked_add(10)?,
         LEGACY_TAG_T8 => {
@@ -304,10 +327,21 @@ fn read_legacy_dimension_for_version(
             }
             r.position.checked_add(6)?
         }
+        LEGACY_TAG_07 if version == Some(DxfVersion::AC1027) => {
+            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+                || r.read_bits(8)? != DIM_T8_EMPTY_SLOT
+                || r.read_bits(6)? != DIM_T4_SUB
+            {
+                return None;
+            }
+            r.position
+        }
         LEGACY_TAG_06 => {
             let _ = r.read_bits(6)?;
             let slot_pos = r.position;
-            if version == Some(DxfVersion::AC1021) && r.read_bits(8)? == DIM_T8_EMPTY_SLOT {
+            if matches!(version, Some(DxfVersion::AC1021) | Some(DxfVersion::AC1027))
+                && r.read_bits(8)? == DIM_T8_EMPTY_SLOT
+            {
                 r.position.checked_add(6)?
             } else {
                 let after = read_tdb_empty_markers(raw, slot_pos)?;
@@ -320,6 +354,17 @@ fn read_legacy_dimension_for_version(
                     _ => return None,
                 }
             }
+        }
+        LEGACY_TAG_08 => {
+            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
+                return None;
+            }
+            let _tdb = crate::domains::tarch_legacy_mep::read_tdb_map(&mut r, 0)?;
+            let _guid = crate::domains::tarch_legacy_symb::read_gb18030_optional_tv(&mut r)?;
+            if r.read_bits(8)? != DIM_T4_SUB {
+                return None;
+            }
+            r.position
         }
         _ => return None,
     };
@@ -338,12 +383,17 @@ pub fn read_legacy_dimension(
 fn dim_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
     match (version, tag) {
         (DxfVersion::AC1015, LEGACY_TAG_T8) => Some("tch_ac1015_t8_dim"),
+        (DxfVersion::AC1018, LEGACY_TAG_T4) => Some("tch_ac1018_t4_dim"),
         (DxfVersion::AC1018, LEGACY_TAG_T5) => Some("tch_ac1018_t5_dim"),
         (DxfVersion::AC1018, LEGACY_TAG_T6) => Some("tch_ac1018_t6_dim"),
         (DxfVersion::AC1018, LEGACY_TAG_T8) => Some("tch_ac1018_t8_dim"),
         (DxfVersion::AC1018, LEGACY_TAG_06) => Some("tch_ac1018_tag06_dim"),
+        (DxfVersion::AC1018, LEGACY_TAG_08) => Some("tch_ac1018_tag08_dim"),
         (DxfVersion::AC1021, LEGACY_TAG_T8) => Some("tch_ac1021_t8_dim"),
         (DxfVersion::AC1021, LEGACY_TAG_06) => Some("tch_ac1021_tag06_dim"),
+        (DxfVersion::AC1027, LEGACY_TAG_T8) => Some("tch_ac1027_t8_dim"),
+        (DxfVersion::AC1027, LEGACY_TAG_06) => Some("tch_ac1027_tag06_dim"),
+        (DxfVersion::AC1027, LEGACY_TAG_07) => Some("tch_ac1027_tag07_dim"),
         _ => None,
     }
 }
@@ -358,6 +408,7 @@ pub fn decode_legacy_col_or_dim(
 ) -> Option<TarchDecodedEntity> {
     if dxf_name.eq_ignore_ascii_case("TCH_COLUMN") {
         let (col, source) = match version {
+            DxfVersion::AC1015 => (read_t8_column(raw, payload_start)?, "tch_ac1015_t8_column"),
             DxfVersion::AC1018 => {
                 if let Some(c) = read_t6_column(raw, payload_start) {
                     (c, "tch_ac1018_t6_column")
@@ -367,7 +418,22 @@ pub fn decode_legacy_col_or_dim(
                     (read_tag06_column(raw, payload_start)?, "tch_ac1018_tag06_column")
                 }
             }
-            DxfVersion::AC1021 => (read_t8_column(raw, payload_start)?, "tch_ac1021_t8_column"),
+            DxfVersion::AC1021 => {
+                if let Some(c) = read_t8_column(raw, payload_start) {
+                    (c, "tch_ac1021_t8_column")
+                } else {
+                    (read_tag06_column(raw, payload_start)?, "tch_ac1021_tag06_column")
+                }
+            }
+            DxfVersion::AC1027 => {
+                if let Some(c) = read_t8_column(raw, payload_start) {
+                    (c, "tch_ac1027_t8_column")
+                } else if let Some(c) = read_t8_layout_column(raw, payload_start, LEGACY_TAG_06) {
+                    (c, "tch_ac1027_tag06_column")
+                } else {
+                    (read_tag06_column(raw, payload_start)?, "tch_ac1027_tag06_tdb_column")
+                }
+            }
             _ => return None,
         };
         return column_to_decoded(dxf_name, col, source);
@@ -379,8 +445,11 @@ pub fn decode_legacy_col_or_dim(
     }
     if !matches!(
         version,
-        DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021
+        DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021 | DxfVersion::AC1027
     ) {
+        return None;
+    }
+    if version == DxfVersion::AC1027 && !dxf_name.eq_ignore_ascii_case("TCH_DIMENSION2") {
         return None;
     }
     let (dim, tag) = read_legacy_dimension_for_version(dxf_name, raw, payload_start, Some(version))?;
@@ -647,5 +716,108 @@ mod tests {
         let (ok, ps) = build_dim(5, None, 100.0, 20.0, &[1000.0]);
         assert!(decode_legacy_col_or_dim("TCH_DIMENSION2", &ok, ps, DxfVersion::AC1032).is_none());
         assert!(decode_legacy_col_or_dim("TCH_WALL", &ok, ps, DxfVersion::AC1018).is_none());
+    }
+
+    #[test]
+    fn decodes_t4_and_tag08_non_empty_tdb_dimensions() {
+        let ps = 8i64;
+        let push_run = |w: &mut BitWriter| {
+            for v in [100.0, 200.0, 0.0, 0.0, 12.0, 1.0] {
+                w.push_bit_double(v);
+            }
+            w.push_u8(2);
+            w.push_bit_double(3000.0);
+            w.push_bit_double(4000.0);
+        };
+        let build_t4 = |b4: u64| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_T4 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_u8(0x00);
+            w.push_bits(b4, 4);
+            push_run(&mut w);
+            w.into_bytes()
+        };
+        let d4 = decode_legacy_col_or_dim(
+            "TCH_DIMENSION2",
+            &build_t4(DIM_T4_SUB),
+            ps,
+            DxfVersion::AC1018,
+        )
+        .expect("t4 dim");
+        assert_eq!(d4.decoded_from, "tch_ac1018_t4_dim");
+        assert_eq!(d4.dimline_offset, Some(1200.0));
+        assert_eq!(d4.measurements, vec![3000.0, 4000.0]);
+        assert!(read_legacy_dimension("TCH_DIMENSION2", &build_t4(0x02), ps).is_none());
+        assert!(decode_legacy_col_or_dim(
+            "TCH_DIMENSION2",
+            &build_t4(DIM_T4_SUB),
+            ps,
+            DxfVersion::AC1021
+        )
+        .is_none());
+
+        let build_tag08 = |post: u8| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_08 as u8);
+            w.push_bit_double(50.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_bits(0x02, 6);
+            w.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
+            w.push_tv(b"K\0");
+            w.push_bit_short(0x05);
+            w.push_bit_double(42.0);
+            w.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
+            w.push_tv(b"{01234567-89ab-cdef-0123-456789abcdef}\0");
+            w.push_u8(post);
+            push_run(&mut w);
+            w.into_bytes()
+        };
+        let d8 = decode_legacy_col_or_dim(
+            "TCH_DIMENSION2",
+            &build_tag08(DIM_T4_SUB as u8),
+            ps,
+            DxfVersion::AC1018,
+        )
+        .expect("tag08 dim");
+        assert_eq!(d8.decoded_from, "tch_ac1018_tag08_dim");
+        assert_eq!(d8.dimline_offset, Some(600.0));
+        assert_eq!(d8.measurements, vec![3000.0, 4000.0]);
+        assert!(read_legacy_dimension("TCH_DIMENSION2", &build_tag08(0x03), ps).is_none());
+        assert!(decode_legacy_col_or_dim(
+            "TCH_DIMENSION2",
+            &build_tag08(DIM_T4_SUB as u8),
+            ps,
+            DxfVersion::AC1021
+        )
+        .is_none());
+
+        // AC1027 TCH_DIMENSION2 (tag ∈ {0x05, 0x06, 0x07}, slot=0x08, fl6=0x01).
+        for (tag, expect_src) in [
+            (LEGACY_TAG_T8, "tch_ac1027_t8_dim"),
+            (LEGACY_TAG_06, "tch_ac1027_tag06_dim"),
+            (LEGACY_TAG_07, "tch_ac1027_tag07_dim"),
+        ] {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(tag as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_u8(DIM_T8_EMPTY_SLOT as u8);
+            w.push_bits(DIM_T4_SUB, 6);
+            push_run(&mut w);
+            let bytes = w.into_bytes();
+            let d27 = decode_legacy_col_or_dim("TCH_DIMENSION2", &bytes, ps, DxfVersion::AC1027)
+                .expect("ac1027 dim2");
+            assert_eq!(d27.decoded_from, expect_src);
+            assert_eq!(d27.measurements, vec![3000.0, 4000.0]);
+            if tag == LEGACY_TAG_07 {
+                assert!(decode_legacy_col_or_dim("TCH_DIMENSION2", &bytes, ps, DxfVersion::AC1018).is_none());
+            }
+            assert!(decode_legacy_col_or_dim("TCH_DIMENSION", &bytes, ps, DxfVersion::AC1027).is_none());
+        }
     }
 }

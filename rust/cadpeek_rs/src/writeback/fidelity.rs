@@ -218,7 +218,7 @@ pub(crate) fn writeback_fidelity_report(
             continue;
         };
         if l.is_frozen() != saved.is_frozen()
-            || l.line_type != saved.line_type
+            || !conservation::same_linetype(&l.line_type, &saved.line_type)
             || l.line_weight != saved.line_weight
             || l.flags.frozen_in_new_viewport != saved.flags.frozen_in_new_viewport
             || l.is_off() != saved.is_off()
@@ -441,10 +441,11 @@ pub(crate) fn writeback_fidelity_report(
             &mut other_xdata,
         );
     }
+    let left_out = super::default_styles::LeftOut::find(expected, actual);
     let mut objects_missing = 0usize;
     let mut object_content = conservation::Changes::default();
     for (h, obj) in crate::iter_object_entries_deterministic(expected) {
-        if expected.is_unwritten_object(obj) {
+        if expected.is_unwritten_object(obj) || left_out.explains(h, obj, actual) {
             continue;
         }
         match actual.objects.get(&h) {

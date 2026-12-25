@@ -1,7 +1,7 @@
 #![cfg(feature = "cli")]
 //! annotate 换行注入被转义、UCS 旋转图纸 inspect→annotate 坐标往返、diff 拆分/合并仅为表示差异
 //! —— CLI 黑盒测试
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub mod support;
@@ -270,6 +270,66 @@ fn cloud_center(out: &Path) -> (f64, f64) {
 }
 
 /// $UCSXDIR = 30° 的模型空间图，取 inspect（自动 UCS 归正）坐标作 --note，
+/// annotate 会替换已有的输出文件，因此输出名必须是图纸：写成备注文件或漏写扩展名时拒绝，原文件不变
+#[test]
+fn annotate_refuses_an_output_that_is_not_a_drawing() {
+    let tmp = hermetic_tempdir();
+    let input = write_dxf(tmp.path(), "plan.dxf", PLAIN_HEADER, &line_ent((0.0, 0.0), (100.0, 50.0)));
+    let notes = tmp.path().join("notes.json");
+    let notes_text = r#"[{"x": 50, "y": 25, "message": "CHECK"}]"#;
+    std::fs::write(&notes, notes_text).unwrap();
+    let bare = tmp.path().join("reviewed");
+    let annotate = |out: &Path, extra: &[&str]| {
+        let args = ["annotate", path_str(&input), "--notes-json", path_str(&notes), "-o", path_str(out)];
+        hermetic_cmd().args(args).args(extra).output().expect("spawn maiyulao-cad")
+    };
+
+    for out in [&notes, &bare] {
+        for extra in [&["--json"][..], &["--json", "--overlay"]] {
+            let res = annotate(out, extra);
+            let said = [res.stdout, res.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(!res.status.success(), "{} was accepted: {said}", out.display());
+            assert!(said.contains("specify a .dxf or .dwg output"), "{said}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), notes_text);
+    assert!(!bare.exists());
+
+    let upper = tmp.path().join("REVIEWED.DXF");
+    let res = annotate(&upper, &["--json"]);
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    assert!(upper.exists());
+}
+
+/// A DXF names linetypes in any letter case and gives a second alignment point to texts that do not
+/// use it. Neither is kept by a DWG, and neither changes the drawing: it can be reviewed and saved
+/// as a DWG.
+#[test]
+fn dxf_drawings_are_annotated_and_saved_as_dwg() {
+    let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");
+    for name in ["01_dimlfac10_unitless.dxf", "05_axes_seam_and_schedule.dxf"] {
+        let tmp = hermetic_tempdir();
+        let dir = tmp.path();
+        let text = std::fs::read_to_string(bench.join(name)).expect(name);
+        let layers = text.replace("  6\nContinuous\n", "  6\nCONTINUOUS\n");
+        assert_ne!(layers, text, "{name} has no layer with a linetype");
+        let [src, noted, saved] = ["in.dxf", "noted.dwg", "saved.dwg"].map(|f| dir.join(f));
+        std::fs::write(&src, layers).unwrap();
+
+        let note = ["annotate", path_str(&src), "-o", path_str(&noted), "--note", "0,0,CHECK"];
+        let out = run_json(&[&note[..], &["--json"]].concat());
+        assert_eq!(out["write_warnings"], json!([]), "{name}: {out}");
+        assert_eq!(out["degraded"], json!(false), "{name}: {out}");
+
+        let code = "return cad.open('in.dxf').saveAs('saved.dwg').ok;";
+        let out = run_json(&["eval", "--code", code, "--workspace", path_str(dir), "--json"]);
+        assert_eq!(out["result"], json!(true), "{name}: {out}");
+        let diff = run_json(&["diff", path_str(&src), path_str(&saved), "--json"]);
+        assert_eq!(diff["total_changes"], json!(0), "{name}: {diff}");
+    }
+}
+
 /// annotate 的逆旋转把修订云中心还原到原 WCS 插入点；--no-rotate 对照证明逆旋转来自 UCS 分支
 #[test]
 fn annotate_inverts_ucs_rotation_roundtrip() {
@@ -447,4 +507,115 @@ fn diff_explode_join_is_representation_only() {
         .as_u64()
         .unwrap_or_else(|| panic!("diff a c total_changes missing: {ac}"));
     assert!(n >= 1, "diff a c reported no change for a shifted edge");
+}
+
+/// One reference to a 50 m truss, and one to a door drawn in millimetres inside a drawing in metres.
+fn block_drawing(dir: &Path, name: &str, truss_deg: f64, door_scale: f64) -> PathBuf {
+    let spec = dir.join(format!("{name}.json"));
+    let out = dir.join(format!("{name}.dxf"));
+    let drawing = json!({
+        "units": "m",
+        "blocks": [
+            {"name": "TRUSS", "entities": [
+                {"type": "line", "layer": "0", "from": [0, 0], "to": [50, 0]},
+                {"type": "line", "layer": "0", "from": [0, 1], "to": [50, 1]}]},
+            {"name": "DOOR_MM", "entities": [
+                {"type": "line", "layer": "0", "from": [0, 0], "to": [900, 0]},
+                {"type": "line", "layer": "0", "from": [900, 0], "to": [900, 40]}]}
+        ],
+        "entities": [
+            {"type": "insert", "layer": "0", "block": "TRUSS", "at": [10, 10],
+             "rotation_deg": truss_deg},
+            {"type": "insert", "layer": "0", "block": "DOOR_MM", "at": [30, 40],
+             "scale": door_scale}
+        ]
+    });
+    std::fs::write(&spec, drawing.to_string()).unwrap();
+    run_json(&["annotate", "--create", path_str(&spec), "-o", path_str(&out), "--json"]);
+    out
+}
+
+/// A block reference is unchanged only if no part of it moved by more than the tolerance. A turn of
+/// 0.2 degrees moves the far end of the truss by 17 cm, and a scale of 0.0015 instead of 0.001 makes
+/// the door half as wide again.
+#[test]
+fn diff_reports_a_small_turn_or_scale_change_of_a_block_reference() {
+    let tmp = hermetic_tempdir();
+    let dir = tmp.path();
+    let old = block_drawing(dir, "old", 0.0, 0.001);
+    let same = block_drawing(dir, "same", 0.0, 0.001);
+    let turned = block_drawing(dir, "turned", 0.2, 0.001);
+    let wider = block_drawing(dir, "wider", 0.0, 0.0015);
+    let diff = |new: &Path, tol: &[&str]| {
+        let v = run_json(&[&["diff", path_str(&old), path_str(new), "--json"], tol].concat());
+        let counts = ["added", "removed", "modified"].map(|k| v[k].as_u64().expect(k));
+        assert_eq!(counts[..2], [0, 0], "{v}");
+        counts[2]
+    };
+    assert_eq!(diff(&same, &[]), 0);
+    assert_eq!(diff(&turned, &[]), 1);
+    assert_eq!(diff(&turned, &["--tol", "0.1"]), 1);
+    assert_eq!(diff(&turned, &["--tol", "0.5"]), 0);
+    assert_eq!(diff(&wider, &[]), 1);
+    assert_eq!(diff(&wider, &["--tol", "0.1"]), 1);
+}
+
+/// A line, and a reference to a block with another line. `dashed` is how the drawing spells the
+/// name of its linetype.
+fn styled_drawing(dir: &Path, name: &str, dashed: &str, line: Value, in_block: Value) -> PathBuf {
+    let styled = |mut entity: Value, own: Value| {
+        entity.as_object_mut().unwrap().extend(own.as_object().unwrap().clone());
+        entity
+    };
+    let long = json!({"type": "line", "layer": "0", "from": [0, 0], "to": [100, 0]});
+    let short = json!({"type": "line", "layer": "0", "from": [0, 0], "to": [20, 0]});
+    let drawing = json!({
+        "units": "mm",
+        "linetypes": [{"name": dashed, "pattern": [12.7, -6.35]}],
+        "blocks": [{"name": "MARK", "entities": [styled(short, in_block)]}],
+        "entities": [
+            styled(long, line),
+            {"type": "insert", "layer": "0", "block": "MARK", "at": [0, 50]}
+        ]
+    });
+    let (spec, out) = (dir.join(format!("{name}.json")), dir.join(format!("{name}.dxf")));
+    std::fs::write(&spec, drawing.to_string()).unwrap();
+    run_json(&["annotate", "--create", path_str(&spec), "-o", path_str(&out), "--json"]);
+    out
+}
+
+/// Linetype and lineweight count like the color: as stored on the object, at the top level and
+/// inside a block. No linetype means ByLayer, and the case of a name does not matter.
+#[test]
+fn diff_reports_linetype_and_lineweight() {
+    let tmp = hermetic_tempdir();
+    let dir = tmp.path();
+    let changes = |old: &Path, new: &Path| {
+        let v = diff_json(old, new);
+        let changes = v["changes"].as_array().unwrap_or_else(|| panic!("changes missing: {v}"));
+        let text = |c: &Value, key: &str| c[key].as_str().expect(key).to_owned();
+        let found = changes.iter().map(|c| ["status", "entity_type", "detail"].map(|k| text(c, k)));
+        found.collect::<Vec<_>>()
+    };
+    let plain = styled_drawing(dir, "plain", "DASHED", json!({}), json!({}));
+    let by_layer = json!({"linetype": "ByLayer", "lineweight": "ByLayer"});
+    let same = styled_drawing(dir, "same", "DASHED", by_layer.clone(), by_layer);
+    assert!(changes(&plain, &same).is_empty());
+
+    let own = |linetype: &str| json!({"linetype": linetype, "lineweight": 50});
+    let upper = styled_drawing(dir, "upper", "DASHED", own("DASHED"), own("DASHED"));
+    let mixed = styled_drawing(dir, "mixed", "Dashed", own("Dashed"), own("Dashed"));
+    assert!(changes(&upper, &mixed).is_empty());
+
+    for (field, value) in [("linetype", json!("DASHED")), ("lineweight", json!(50))] {
+        let own = json!({field: value});
+        let line = styled_drawing(dir, field, "DASHED", own.clone(), json!({}));
+        let detail = format!("{field} changed");
+        assert_eq!(changes(&plain, &line), [["modified", "LINE", detail.as_str()]]);
+
+        let block = styled_drawing(dir, &format!("{field}-block"), "DASHED", json!({}), own);
+        let found = changes(&plain, &block);
+        assert_eq!(found.len(), 1, "{field}: {found:?}");
+        assert_eq!(found[0][..2], ["modified", "INSERT"], "{field}: {found:?}");
+    }
 }

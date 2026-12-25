@@ -1,6 +1,7 @@
 //! Unified staging, preflight, fidelity validation, and atomic publication gate for all
 //! native CAD writers (`health_annotate`, `drawing::create`, `drawing::edit`, `batch_frames`).
 mod conservation;
+mod default_styles;
 mod fidelity;
 mod preflight;
 mod r12_handles;

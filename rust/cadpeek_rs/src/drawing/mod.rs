@@ -32,6 +32,8 @@ use serde_json::{json, Value};
 use std::{io::Read, path::Path};
 pub use suggestions::suggest_links;
 pub use dependencies::dependencies;
+pub(crate) use curves::accepts_hatch_boundary;
+pub(crate) use properties::accepts_hatch_gradient;
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::edit;
 

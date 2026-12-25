@@ -34,6 +34,7 @@ pub mod tarch_legacy_tail;
 pub mod tarch_legacy_text;
 pub mod tarch_space;
 pub mod tarch_tch;
+pub(crate) mod text_lex;
 pub mod titleblock;
 
 /// Build the deterministic default [`cad_plugin_api::AnalyzerRegistry`] with all 3 built-in
@@ -162,7 +163,7 @@ impl HasAxisPoint for crate::scene_ir::BlockInstanceRow {
     }
 }
 
-impl HasAxisPoint for &crate::scene_ir::BlockInstanceRow {
+impl HasAxisPoint for crate::scene_ir::InstanceRow<'_> {
     #[inline]
     fn axis_point(&self) -> Option<(f64, f64)> {
         Some((self.x, self.y))
@@ -848,6 +849,7 @@ pub fn compute_audit_domain_payload(
                     selected: &layer_set,
                     predecoded_tarch: Some(&decoded_tarch),
                     pack,
+                    units: Default::default(),
                 },
             )
             .ok();
