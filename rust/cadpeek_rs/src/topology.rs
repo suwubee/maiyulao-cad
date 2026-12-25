@@ -9,6 +9,7 @@
 use crate::pdf_export::{export_diff_redline_pdf, export_pdf_frames};
 use crate::doc_loader::load_cached_doc;
 use crate::render::{render_file_ex, render_file_with_revclouds};
+use crate::scene_ir::{OwnLineweight, OwnProperties};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
     entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
@@ -19,6 +20,7 @@ use rstar::{RTree, RTreeObject, AABB};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
+use std::hash::Hash;
 use std::path::Path;
 
 // ===========================================================================
@@ -674,7 +676,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             ));
         }
         if let Some(txt) = ent.text.as_deref() {
-            if !txt.trim().is_empty() {
+            if !ent.occluded_by_wipeout && !txt.trim().is_empty() {
                 let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
                 let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
                 text_items.push((cx, cy, txt.trim(), ent.space.eq_ignore_ascii_case(&raw_layout)));
@@ -1570,6 +1572,22 @@ fn spline_within_tol(a: &crate::curves::SplineControls, b: &crate::curves::Splin
     })
 }
 
+/// Whether a turn and a change of scale move no point of a block reference by more than `tol`.
+/// The angle or the ratio alone cannot tell: 0.2° move the far end of a 50 m block by 175 mm.
+fn block_turn_and_scale_within_tol(
+    ea: &DiffEnt, eb: &DiffEnt, turn_deg: f64, scales: [(f64, f64); 2], tol: f64,
+) -> bool {
+    let reach = [ea, eb].into_iter().fold(0.0_f64, |reach, e| {
+        let ((x, y), (x0, y0, x1, y1)) = (e.anchor_xy, e.bbox);
+        reach.max((x0 - x).abs().max((x1 - x).abs()).hypot((y0 - y).abs().max((y1 - y).abs())))
+    });
+    let moved = |(a, b): (f64, f64)| {
+        let largest = a.abs().max(b.abs());
+        if largest > 0.0 { (a - b).abs() / largest * reach } else { 0.0 }
+    };
+    turn_deg.to_radians() * reach <= tol && scales.into_iter().all(|s| moved(s) <= tol)
+}
+
 /// Continuous geometric equivalence within tolerance `tol`.
 fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
     if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
@@ -1775,6 +1793,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 && (sxa - sxb).abs() <= 1e-3 * sxa.abs().max(1.0)
                 && (sya - syb).abs() <= 1e-3 * sya.abs().max(1.0)
                 && rd <= 0.25
+                && block_turn_and_scale_within_tol(ea, eb, rd, [(*sxa, *sxb), (*sya, *syb)], tol)
                 && (ea.anchor_xy.0 - eb.anchor_xy.0).hypot(ea.anchor_xy.1 - eb.anchor_xy.1) <= tol
         }
         (DiffGeom::Other, DiffGeom::Other) => {
@@ -1802,6 +1821,9 @@ struct DiffEnt {
     exact_sig: String,
     text_val: String,
     color: acadrust::Color,
+    /// In lower case, because two drawings can spell the same name differently.
+    linetype: String,
+    lineweight: OwnLineweight,
     thickness: f64,
     elevation: f64,
     geom: DiffGeom,
@@ -1811,6 +1833,12 @@ impl DiffEnt {
     fn attribute_change(&self, other: &Self, tol: f64) -> Option<&'static str> {
         if self.color != other.color {
             return Some("color");
+        }
+        if self.linetype != other.linetype {
+            return Some("linetype");
+        }
+        if self.lineweight != other.lineweight {
+            return Some("lineweight");
         }
         if self.presentation != other.presentation {
             return Some("presentation");
@@ -2753,6 +2781,9 @@ fn hash_entity_local_content(
     let code = color.index().map(i64::from)
         .unwrap_or_else(|| 0x1000000 + i64::from(color.to_true_color_value().unwrap_or_default()));
     hash_i64(&mut h, code);
+    let own = OwnProperties::of(doc, e.common());
+    hash_str(&mut h, &own.linetype.to_ascii_lowercase());
+    own.lineweight.hash(&mut h);
     hash_i64(&mut h, q(crate::geometry_core::extrusion_thickness(e)));
     hash_i64(&mut h, q(diff_elevation(e)));
     if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
@@ -3454,6 +3485,7 @@ fn extract_diff_entities_aligned(
             _ => format!("B:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3)),
         };
         let sig = format!("{}|{}|{}|{}", dt, ly, geom_fp, txt);
+        let own = OwnProperties::of(doc, e.common());
         out.push(DiffEnt {
             presentation,
             handle: h_hex,
@@ -3464,6 +3496,8 @@ fn extract_diff_entities_aligned(
             exact_sig: sig,
             text_val: txt,
             color: e.common().color,
+            linetype: own.linetype.to_ascii_lowercase(),
+            lineweight: own.lineweight,
             thickness: crate::geometry_core::extrusion_thickness(e) * align_scale,
             elevation: diff_elevation(e) * align_scale,
             geom: cont_geom,

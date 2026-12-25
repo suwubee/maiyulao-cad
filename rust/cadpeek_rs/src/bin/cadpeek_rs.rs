@@ -643,6 +643,18 @@ struct RenderArgs {
     save_context: bool,
 }
 
+// A group of its own, because every option listed in `Commands` enlarges one stack frame, which in
+// an unoptimized build nearly fills the 2 MiB of a test thread.
+#[derive(Args)]
+struct QueryRowArgs {
+    /// With --instances: include referenced block definitions (base_point, attdefs, local entities)
+    #[arg(long)]
+    include_blocks: bool,
+    /// With --json: add the color, linetype and lineweight stored on each object (`own`), before ByLayer and ByBlock are resolved
+    #[arg(long)]
+    include_properties: bool,
+}
+
 #[derive(Args)]
 struct CropArgs {
     #[command(flatten)]
@@ -785,7 +797,7 @@ AI AGENT NOTES:
         #[arg(value_name = "PATH")]
         file: String,
         /// List native instances by hex handle or resolve a native or viewport source_ref
-        #[arg(long, conflicts_with_all = ["text","instances","include_blocks","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes"])]
+        #[arg(long, conflicts_with_all = ["text","instances","include_blocks","include_properties","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes"])]
         source: Option<String>,
         /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
@@ -826,9 +838,8 @@ AI AGENT NOTES:
         /// Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs
         #[arg(long)]
         instances: bool,
-        /// With --instances: include referenced block definitions (base_point, attdefs, local entities)
-        #[arg(long)]
-        include_blocks: bool,
+        #[command(flatten)]
+        rows: QueryRowArgs,
         /// Count all matches before pagination without returning rows
         #[arg(long)]
         count_only: bool,
@@ -3070,7 +3081,7 @@ fn run() -> Result<(), CadError> {
             text,
             regex,
             instances,
-            include_blocks,
+            rows: QueryRowArgs { include_blocks, include_properties },
             count_only,
             group_by,
             suggest_links,
@@ -3102,6 +3113,7 @@ fn run() -> Result<(), CadError> {
                     || regex
                     || instances
                     || include_blocks
+                    || include_properties
                     || count_only
                     || group_by.is_some()
                     || like_bbox.is_some()
@@ -3132,6 +3144,8 @@ fn run() -> Result<(), CadError> {
                 has_like_bbox: like_bbox.is_some(),
                 has_instances: instances,
                 include_blocks,
+                include_properties,
+                all_layouts: layout.eq_ignore_ascii_case("all"),
                 has_block: block.is_some(),
                 count_only,
                 group_by: group_by.as_deref(),
@@ -3331,7 +3345,8 @@ fn run() -> Result<(), CadError> {
                             text_filter: Some((pattern.as_str(), regex)), include_occluded, include_hidden_layers: include_hidden,
                         },
                         _rust_core::scene_ir::PageCursor::new(offset, eff_limit), false,
-                    )?;
+                    )?
+                    .with_properties(&file, &layout, include_properties && json)?;
                     let res = page.entities(include_points, include_occluded)?;
                     if json {
                         print_query_entities_page(
@@ -3408,7 +3423,8 @@ fn run() -> Result<(), CadError> {
                             text_filter: None, include_occluded: false, include_hidden_layers: include_hidden,
                         },
                         _rust_core::scene_ir::PageCursor::new(offset, limit), true,
-                    )?;
+                    )?
+                    .with_properties(&file, &layout, include_properties && json)?;
                     if json {
                         let res = page.instances()?;
                         let blocks = if include_blocks {
@@ -3452,7 +3468,8 @@ fn run() -> Result<(), CadError> {
                             text_filter: None, include_occluded, include_hidden_layers: include_hidden,
                         },
                         _rust_core::scene_ir::PageCursor::new(offset, limit), false,
-                    )?;
+                    )?
+                    .with_properties(&file, &layout, include_properties && json)?;
                     let res = page.entities(include_points, include_occluded)?;
                     if json {
                         print_query_entities_page(
@@ -3712,7 +3729,7 @@ fn run() -> Result<(), CadError> {
                             layers: &layers,
                             bbox: bb,
                             limit,
-                            pack: &pack,
+                            unit: unit.as_deref(), scale: eff_scale, pack: &pack,
                         },
                     )?;
                     if json {
@@ -3752,7 +3769,7 @@ fn run() -> Result<(), CadError> {
                             bbox: bb,
                             include_vertices: !no_vertices,
                             limit,
-                            pack: &pack,
+                            unit: unit.as_deref(), scale: eff_scale, pack: &pack,
                         },
                     )?;
                     if json {
@@ -4128,13 +4145,23 @@ fn run() -> Result<(), CadError> {
                     )?;
                 }
                 RenderRoute::ExportCad => {
-                    let out_is_pdf = Path::new(req.out)
+                    let out_path = Path::new(req.out);
+                    let ext_is_pdf = out_path
                         .extension()
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("pdf"))
                         .unwrap_or(false);
+                    let fmt_is_pdf = req
+                        .format
+                        .is_some_and(|f| f.eq_ignore_ascii_case("pdf"));
+                    let out_is_pdf = ext_is_pdf || fmt_is_pdf;
+                    let pdf_target = if out_is_pdf && !ext_is_pdf && out_path.is_dir() {
+                        Some(out_path.join("frames.pdf").to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
                     let exp_dir = (req.split_frames && !out_is_pdf).then_some(req.out);
-                    let exp_pdf = out_is_pdf.then_some(req.out);
+                    let exp_pdf = out_is_pdf.then_some(pdf_target.as_deref().unwrap_or(req.out));
                     let res = export_frames_unified_with_cad_rs(
                         req.file,
                         req.layout,
@@ -4204,6 +4231,7 @@ fn run() -> Result<(), CadError> {
                         layers: layers_opt,
                         plot: req.plot,
                         stb_layers: req.stb_layers,
+                        shx_dir: req.shx_dir,
                     },
                     args.common.json,
                     v7_ctx,
@@ -4220,6 +4248,7 @@ fn run() -> Result<(), CadError> {
                         max_px: req.max_px,
                         ctb: req.ctb,
                         font: req.font,
+                        shx_dir: req.shx_dir,
                         layers: layers_opt,
                     },
                     args.common.json,
@@ -4352,6 +4381,7 @@ fn run() -> Result<(), CadError> {
                     layers: None,
                     plot: false,
                     stb_layers: None,
+                    shx_dir: None,
                 },
                 args.common.json,
                 None,
@@ -5094,6 +5124,7 @@ fn run() -> Result<(), CadError> {
                     max_px: args.max_px,
                     ctb: args.common.ctb.as_deref(),
                     font: None,
+                    shx_dir: None,
                     layers: None,
                 },
                 args.common.json,
