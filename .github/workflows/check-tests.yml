@@ -35,3 +35,29 @@ jobs:
           echo "=== start"
           python3 -u check/compare.py "$PWD/exe/before" "$PWD/exe/after" out drawings/*.dxf $(find tests/fixtures -name '*.dwg' -o -name '*.dxf' | sort) 2>&1
           echo "=== end"
+  slow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Where inspect spends its time
+        run: |
+          (cd rust/cadpeek_rs && CARGO_PROFILE_CI_STRIP=none CARGO_PROFILE_CI_DEBUG=1 cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -2)
+          EXE=$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)
+          pip install -q ezdxf 2>&1 | tail -1
+          sudo apt-get install -y -qq gdb >/dev/null 2>&1
+          mkdir -p drawings && python3 check/plan.py drawings
+          "$EXE" render drawings/garden_upright.dxf -o garden.pdf --layout Model --json >/dev/null
+          echo "=== start"
+          for f in drawings/garden_upright.dxf garden.pdf; do
+            S=$(date +%s); "$EXE" inspect $f --json > out.json & P=$!
+            for i in 1 2 3; do
+              sleep 25; kill -0 $P 2>/dev/null || break
+              echo "--- $f after $(( $(date +%s) - S )) s"; sudo gdb -p $(pgrep -n maiyulao-cad) -batch -ex "thread apply all bt 14" 2>/dev/null | grep -E '^#|^Thread' | cut -c1-230 | head -60
+            done
+            wait $P || true; echo "$f: $(( $(date +%s) - S )) s, $(wc -c < out.json) bytes"
+          done
+          echo "=== end"

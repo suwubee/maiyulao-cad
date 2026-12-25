@@ -195,7 +195,7 @@ def differences(a, b):
 
 total = [0, 0]
 for src in sys.argv[4:]:
-    for layout in ("Model", "all"):
+    for layout in ("Model",) if src.startswith("drawings/") else ("Model", "all"):
         a, b = f"{OUT}/before.pdf", f"{OUT}/after.pdf"
         ta, oka, ia = export(BEFORE, src, layout, a)
         tb, okb, ib = export(AFTER, src, layout, b)
@@ -232,6 +232,8 @@ for src in sys.argv[4:]:
                 row.append(f"{tool.__name__}: lighter {(far.max(1) > 48).sum()} darker {(far.min(1) < -48).sum()}, with wide bounds {(wide.max(1) > 48).sum()} {(wide.min(1) < -48).sum()}, of {len(p)}, dark {(p.min(1) < 128).sum()}")
             print(f"     {dpi} dpi {box or 'page'}:", "; ".join(row))
         print("     lines over each other, exactly / within 0.01 pt:", doubles(x), "->", doubles(y))
-        print("     read back:", differences(read_back(AFTER, a), read_back(AFTER, b)))
+        if not src.startswith("drawings/"):
+            t = time.time()
+            print("     read back:", differences(read_back(AFTER, a), read_back(AFTER, b)), f"({time.time() - t:.1f} s)")
         sys.stdout.flush()
 print(f"all together: {total[0]/1024:.0f} -> {total[1]/1024:.0f} KB")
