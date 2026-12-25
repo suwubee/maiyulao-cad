@@ -20,4 +20,4 @@ def one(f):
         for out in ("dxf", "dwg"):
             v = cli(t, "annotate", src, "-o", "note." + out, "--note", "0,0,CHECK", "--json")
             print("   annotate ->", out, "ok" if v.get("ok") and "error_code" not in v else "REFUSED " + str(v.get("message") or v)[:300], flush=True)
-for f in [root / "public_dwgs" / "sample_AC1014.dwg", root / "public_dwgs" / "sample_AC1015.dwg"] + sorted(root.glob("*.dxf")): one(f)
+for f in [root / "public_dwgs" / "sample_AC1014.dwg", root / "public_dwgs" / "sample_AC1015.dwg"] + [f for f in sorted(root.rglob("*.dxf")) if f.name != "torture_master.dxf"] + [root / "torture_master.dxf"]: one(f)
