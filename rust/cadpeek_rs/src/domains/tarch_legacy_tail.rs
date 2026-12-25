@@ -20,7 +20,7 @@ use crate::domains::tarch_legacy_mleader::{
     MAX_ABS_SITE_COORD, POST_03, SLOT_EMPTY, T6_BRANCH_OMIT_DATUM,
 };
 use crate::domains::tarch_legacy_symb::{empty_tarch_entity, read_raw_2d};
-use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
+use crate::protocol::{CustomPolyline, CustomTextSpan, TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 
 const LEGACY_TAG_04: u64 = 0x04;
@@ -30,6 +30,91 @@ const MAX_SHEET_DIM: usize = 512;
 const MAX_SHEET_MERGED: usize = 512;
 const SECTION_U8B_EXT_TAIL: u64 = 0x20;
 const SECTION_TAIL_TAG_16B: u64 = 0xC408;
+/// Exact 34-bit `TDBXDATAMAP` `Point3d` entry prefix observed across `AC1024`/`AC1027`/`AC1032`.
+const TDBX_PT34_MARKER: u64 = 0x0540_0000;
+const TDBX_PT34_MASK: u64 = (1u64 << 34) - 1;
+const MAX_TDBX_PT34_POINTS: usize = 16;
+
+fn scan_tdbx_pt34_points(raw: &[u8], ps: i64) -> Vec<[f64; 3]> {
+    let bits = raw.len() as i64 * 8;
+    let Some(start) = ps.checked_add(18) else {
+        return Vec::new();
+    };
+    if start + 34 + 6 > bits {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = start;
+    let mut win: u64 = 0;
+    let mut loaded: usize = 0;
+    let limit = bits - 6;
+    while pos < limit && out.len() < MAX_TDBX_PT34_POINTS {
+        let byte = raw[(pos >> 3) as usize];
+        let bit = ((byte >> (7 - (pos & 7))) & 1) as u64;
+        win = ((win << 1) | bit) & TDBX_PT34_MASK;
+        loaded = (loaded + 1).min(34);
+        pos += 1;
+        if loaded == 34 && win == TDBX_PT34_MARKER {
+            let mut r = TchBitReader::new(raw, pos);
+            if let Some(pt) = read_bd3_bounded(&mut r) {
+                if pt.iter().all(|v| v.is_finite()) {
+                    out.push(pt);
+                    pos = r.position;
+                    win = 0;
+                    loaded = 0;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decode_tdbx_pt34_modern(
+    dxf_name: &str,
+    raw: &[u8],
+    ps: i64,
+    ver: DxfVersion,
+) -> Option<TarchDecodedEntity> {
+    if !matches!(ver, DxfVersion::AC1024 | DxfVersion::AC1027 | DxfVersion::AC1032) {
+        return None;
+    }
+    let name = dxf_name.to_ascii_uppercase();
+    let (kind, source, need_pair) = match name.as_str() {
+        "TCH_DBHVACDUCT" => (TarchEntityKind::Pipe, "tch_tdbx_pt34_hvacduct", true),
+        "TCH_CABLETRY" => (TarchEntityKind::Other, "tch_tdbx_pt34_cabletry", true),
+        "TCH_HVACDIMENSION" if matches!(ver, DxfVersion::AC1024 | DxfVersion::AC1032) => {
+            (TarchEntityKind::Dimension, "tch_tdbx_pt34_hvacdim", true)
+        }
+        "TCH_DBHFITTING" => (TarchEntityKind::PipeFitting, "tch_tdbx_pt34_hvacfitting", false),
+        "TCH_DBHEQUIPMENT" => (TarchEntityKind::Equipment, "tch_tdbx_pt34_dbhequipment", false),
+        "TCH_EFITTING" => (TarchEntityKind::Other, "tch_tdbx_pt34_efitting", false),
+        _ => return None,
+    };
+    let pts = scan_tdbx_pt34_points(raw, ps);
+    let min_pts = if need_pair { 2 } else { 1 };
+    if pts.len() < min_pts {
+        return None;
+    }
+    let mut dec = empty_tarch_entity(dxf_name, kind, source);
+    let p0 = pts[0];
+    dec.start = Some([p0[0], p0[1]]);
+    if need_pair {
+        let p1 = pts[1];
+        dec.end = Some([p1[0], p1[1]]);
+        dec.center = Some([0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])]);
+        dec.properties
+            .insert("p0_z".to_string(), Some(format!("{:.3}", p0[2])));
+        dec.properties
+            .insert("p1_z".to_string(), Some(format!("{:.3}", p1[2])));
+    } else {
+        dec.center = Some([p0[0], p0[1]]);
+        dec.properties
+            .insert("pt0_z".to_string(), Some(format!("{:.3}", p0[2])));
+    }
+    dec.properties
+        .insert("tdb_pt_count".to_string(), Some(pts.len().to_string()));
+    Some(dec)
+}
 
 fn read_idx(r: &mut TchBitReader<'_>, is_t5: bool) -> Option<usize> {
     let v = if is_t5 {
@@ -339,23 +424,26 @@ fn decode_symb_section(
     Some(dec)
 }
 
-fn read_sheet_style(r: &mut TchBitReader<'_>) -> Option<()> {
+fn read_sheet_style(r: &mut TchBitReader<'_>) -> Option<Option<f64>> {
     let mask = r.read_bits(8)?;
-    match mask {
-        0x00 => {}
+    let ht = match mask {
+        0x00 => None,
         0x01 | 0x05 => {
             let _ah = r.read_bits(8)?;
+            None
         }
         0x20 => {
             let _wf = read_bd_strict(r)?;
+            None
         }
         0x21 => {
             let _ah = r.read_bits(8)?;
             let _wf = read_bd_strict(r)?;
+            None
         }
         0x41 => {
             let _ah = r.read_bits(8)?;
-            let _ht = read_bd_strict(r)?;
+            Some(read_bd_strict(r)?)
         }
         0x7f => {
             let _ah = r.read_bits(8)?;
@@ -363,18 +451,18 @@ fn read_sheet_style(r: &mut TchBitReader<'_>) -> Option<()> {
             let _c_bs = r.read_bit_short()?;
             let _c_u8 = r.read_bits(8)?;
             let _wf = read_bd_strict(r)?;
-            let _ht = read_bd_strict(r)?;
+            Some(read_bd_strict(r)?)
         }
         _ => return None,
-    }
-    Some(())
+    };
+    Some(ht)
 }
 
 fn read_sheet_cell_v2(
     r: &mut TchBitReader<'_>,
     fmt: u64,
     is_ac21: bool,
-) -> Option<Option<String>> {
+) -> Option<(Option<String>, Option<f64>)> {
     if r.read_bits(8)? != fmt || r.read_bits(8)? != 0x80 {
         return None;
     }
@@ -402,17 +490,16 @@ fn read_sheet_cell_v2(
     if (sub & 0x08) != 0 {
         let _wf = read_bd_strict(r)?;
     }
-    if (sub & 0x10) != 0 {
-        let _ht = read_bd_strict(r)?;
-    }
+    let ht = if (sub & 0x10) != 0 {
+        Some(read_bd_strict(r)?)
+    } else {
+        None
+    };
     if fmt == 2 && r.read_bits(8)? != 0 {
         return None;
     }
-    if is_ac21 {
-        Some(None)
-    } else {
-        read_gbk_tv(r)
-    }
+    let text = if is_ac21 { None } else { read_gbk_tv(r)? };
+    Some((text, ht))
 }
 
 fn read_sheet_prefix(r: &mut TchBitReader<'_>, tag: u64) -> Option<u64> {
@@ -453,22 +540,28 @@ fn read_sheet_prefix(r: &mut TchBitReader<'_>, tag: u64) -> Option<u64> {
     matches!(fmt, 1 | 2).then_some(fmt)
 }
 
-fn skip_sheet_defs(r: &mut TchBitReader<'_>, fmt: u64, is_t5: bool) -> Option<(usize, usize)> {
+fn read_sheet_defs(r: &mut TchBitReader<'_>, fmt: u64, is_t5: bool) -> Option<(Vec<f64>, Vec<f64>)> {
     let n_cols = read_idx(r, is_t5)?;
+    let mut col_widths = Vec::with_capacity(n_cols);
     for _ in 0..n_cols {
         if r.read_bits(8)? != 1 || r.read_bits(8)? != fmt {
             return None;
         }
-        read_sheet_style(r)?;
+        let _ = read_sheet_style(r)?;
         if fmt == 2 && r.read_bits(8)? != 0 {
             return None;
         }
         for _ in 0..3 {
             let _ = r.read_bits(8)?;
         }
-        let _cw = read_bd_strict(r)?;
+        let cw = read_bd_strict(r)?;
+        if cw < 0.0 {
+            return None;
+        }
+        col_widths.push(cw);
     }
     let n_rows = read_idx(r, is_t5)?;
+    let mut row_heights = Vec::with_capacity(n_rows);
     for _ in 0..n_rows {
         if r.read_bits(8)? != 1 || r.read_bits(8)? != 1 {
             return None;
@@ -484,8 +577,9 @@ fn skip_sheet_defs(r: &mut TchBitReader<'_>, fmt: u64, is_t5: bool) -> Option<(u
             return None;
         }
         let _rz = r.read_bits(8)?;
+        row_heights.push(rh);
     }
-    Some((n_cols, n_rows))
+    Some((col_widths, row_heights))
 }
 
 fn read_sheet_merged(
@@ -494,7 +588,7 @@ fn read_sheet_merged(
     is_t5: bool,
     is_ac21: bool,
     dims: (usize, usize),
-) -> Option<(Vec<[usize; 4]>, Vec<Option<String>>)> {
+) -> Option<(Vec<[usize; 4]>, Vec<Option<String>>, Vec<Option<f64>>)> {
     let n_merged_i = r.read_bit_short()?;
     if n_merged_i < 0 || n_merged_i as usize > MAX_SHEET_MERGED {
         return None;
@@ -502,8 +596,11 @@ fn read_sheet_merged(
     let n_merged = n_merged_i as usize;
     let mut rects = Vec::with_capacity(n_merged);
     let mut texts = Vec::with_capacity(n_merged);
+    let mut hts = Vec::with_capacity(n_merged);
     for _ in 0..n_merged {
-        texts.push(read_sheet_cell_v2(r, fmt, is_ac21)?);
+        let (txt, ht) = read_sheet_cell_v2(r, fmt, is_ac21)?;
+        texts.push(txt);
+        hts.push(ht);
         let _mf = r.read_bits(8)?;
         let (r0, c0, r1, c1) = (
             read_idx(r, is_t5)?,
@@ -516,7 +613,283 @@ fn read_sheet_merged(
         }
         rects.push([r0, c0, r1, c1]);
     }
-    Some((rects, texts))
+    Some((rects, texts, hts))
+}
+
+struct SheetLayoutSpec<'a> {
+    origin: [f64; 2],
+    scale: f64,
+    f2: u64,
+    dh: f64,
+    col_widths: &'a [f64],
+    row_heights: &'a [f64],
+    merged: &'a [[usize; 4]],
+}
+
+struct SheetGrid {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    owner: Vec<Option<u16>>,
+    n_cols: usize,
+    n_rows: usize,
+    oy: f64,
+    title_h: f64,
+}
+
+impl SheetGrid {
+    fn owner_at(&self, ri: usize, ci: usize) -> Option<u16> {
+        self.owner.get(ri * self.n_cols + ci).copied().flatten()
+    }
+}
+
+fn build_sheet_grid(spec: &SheetLayoutSpec<'_>) -> Option<SheetGrid> {
+    let n_cols = spec.col_widths.len();
+    let n_rows = spec.row_heights.len();
+    let total_cells = n_rows.checked_mul(n_cols)?;
+    let title_h = if spec.f2 != 0 && spec.dh.is_finite() && spec.dh > 0.0 {
+        spec.dh * spec.scale
+    } else {
+        0.0
+    };
+    let mut xs = Vec::with_capacity(n_cols + 1);
+    let mut cur_x = spec.origin[0];
+    xs.push(cur_x);
+    for &cw in spec.col_widths {
+        cur_x += cw * spec.scale;
+        if !cur_x.is_finite() {
+            return None;
+        }
+        xs.push(cur_x);
+    }
+    let mut ys = Vec::with_capacity(n_rows + 1);
+    let mut cur_y = spec.origin[1] - title_h;
+    if !cur_y.is_finite() {
+        return None;
+    }
+    ys.push(cur_y);
+    for &rh in spec.row_heights {
+        cur_y -= rh * spec.scale;
+        if !cur_y.is_finite() {
+            return None;
+        }
+        ys.push(cur_y);
+    }
+    let mut owner = vec![None; total_cells];
+    for (mid, &[r0, c0, r1, c1]) in spec.merged.iter().enumerate() {
+        let mid_u16 = u16::try_from(mid).ok()?;
+        for ri in r0..=r1 {
+            for ci in c0..=c1 {
+                let slot = owner.get_mut(ri * n_cols + ci)?;
+                if slot.is_none() {
+                    *slot = Some(mid_u16);
+                }
+            }
+        }
+    }
+    Some(SheetGrid {
+        xs,
+        ys,
+        owner,
+        n_cols,
+        n_rows,
+        oy: spec.origin[1],
+        title_h,
+    })
+}
+
+fn build_sheet_polylines(grid: &SheetGrid, f2: u64) -> Vec<CustomPolyline> {
+    let mut out = Vec::new();
+    if f2 != 0 && grid.title_h > 0.0 && grid.n_cols > 0 {
+        let (x0, x1) = (grid.xs[0], grid.xs[grid.n_cols]);
+        let (y_top, y_bot) = (grid.oy, grid.ys[0]);
+        out.push(CustomPolyline {
+            points: vec![[x0, y_bot], [x0, y_top], [x1, y_top], [x1, y_bot]],
+            closed: grid.n_rows == 0,
+        });
+    }
+    for r in 0..=grid.n_rows {
+        let mut run_start: Option<usize> = None;
+        for c in 0..grid.n_cols {
+            let suppressed = r > 0
+                && r < grid.n_rows
+                && matches!(
+                    (grid.owner_at(r - 1, c), grid.owner_at(r, c)),
+                    (Some(a), Some(b)) if a == b
+                );
+            if !suppressed {
+                run_start.get_or_insert(c);
+            } else if let Some(c0) = run_start.take() {
+                if grid.xs[c] != grid.xs[c0] {
+                    out.push(CustomPolyline {
+                        points: vec![[grid.xs[c0], grid.ys[r]], [grid.xs[c], grid.ys[r]]],
+                        closed: false,
+                    });
+                }
+            }
+        }
+        if let Some(c0) = run_start {
+            if grid.xs[grid.n_cols] != grid.xs[c0] {
+                out.push(CustomPolyline {
+                    points: vec![
+                        [grid.xs[c0], grid.ys[r]],
+                        [grid.xs[grid.n_cols], grid.ys[r]],
+                    ],
+                    closed: false,
+                });
+            }
+        }
+    }
+    for c in 0..=grid.n_cols {
+        let mut run_start: Option<usize> = None;
+        for r in 0..grid.n_rows {
+            let suppressed = c > 0
+                && c < grid.n_cols
+                && matches!(
+                    (grid.owner_at(r, c - 1), grid.owner_at(r, c)),
+                    (Some(a), Some(b)) if a == b
+                );
+            if !suppressed {
+                run_start.get_or_insert(r);
+            } else if let Some(r0) = run_start.take() {
+                if grid.ys[r] != grid.ys[r0] {
+                    out.push(CustomPolyline {
+                        points: vec![[grid.xs[c], grid.ys[r0]], [grid.xs[c], grid.ys[r]]],
+                        closed: false,
+                    });
+                }
+            }
+        }
+        if let Some(r0) = run_start {
+            if grid.ys[grid.n_rows] != grid.ys[r0] {
+                out.push(CustomPolyline {
+                    points: vec![
+                        [grid.xs[c], grid.ys[r0]],
+                        [grid.xs[c], grid.ys[grid.n_rows]],
+                    ],
+                    closed: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn sheet_text_height(
+    primary_ht: Option<f64>,
+    fallback_ht: Option<f64>,
+    dh: f64,
+    fallback_band_h: f64,
+    scale: f64,
+) -> f64 {
+    if let Some(h) = primary_ht.filter(|v| v.is_finite() && *v > 0.0) {
+        return (h * scale).max(1e-3);
+    }
+    if let Some(h) = fallback_ht.filter(|v| v.is_finite() && *v > 0.0) {
+        return (h * scale).max(1e-3);
+    }
+    let band = if dh.is_finite() && dh > 0.0 {
+        dh
+    } else {
+        fallback_band_h
+    };
+    (band * scale * 0.45).max(1e-3)
+}
+
+struct SheetTextSpec<'a> {
+    f2: u64,
+    dh: f64,
+    scale: f64,
+    default_ht: Option<f64>,
+    title_ht: Option<f64>,
+    title: Option<&'a str>,
+    row_heights: &'a [f64],
+    merged: &'a [[usize; 4]],
+    merged_texts: &'a [Option<String>],
+    merged_hts: &'a [Option<f64>],
+    grid_texts: &'a [Option<String>],
+    unmerged_cells: &'a [(usize, usize, Option<f64>)],
+}
+
+fn build_sheet_extra_texts(grid: &SheetGrid, spec: &SheetTextSpec<'_>) -> Vec<CustomTextSpan> {
+    let mut out = Vec::new();
+    let fallback_title_band = spec.row_heights.first().copied().unwrap_or(0.0);
+    if spec.f2 != 0 && grid.n_cols > 0 {
+        if let Some(t) = spec.title.filter(|s| !s.is_empty()) {
+            out.push(CustomTextSpan {
+                text: t.to_string(),
+                anchor: [
+                    0.5 * (grid.xs[0] + grid.xs[grid.n_cols]),
+                    grid.oy - 0.5 * grid.title_h,
+                ],
+                height: sheet_text_height(
+                    spec.title_ht,
+                    spec.default_ht,
+                    spec.dh,
+                    fallback_title_band,
+                    spec.scale,
+                ),
+                rotation_rad: 0.0,
+                align_x: 0.5,
+                align_y: 0.5,
+            });
+        }
+    }
+    for (mid, &[r0, c0, r1, c1]) in spec.merged.iter().enumerate() {
+        let Some(t) = spec
+            .merged_texts
+            .get(mid)
+            .and_then(|o| o.as_deref())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let cell_ht = spec.merged_hts.get(mid).copied().flatten();
+        out.push(CustomTextSpan {
+            text: t.to_string(),
+            anchor: [
+                0.5 * (grid.xs[c0] + grid.xs[c1 + 1]),
+                0.5 * (grid.ys[r0] + grid.ys[r1 + 1]),
+            ],
+            height: sheet_text_height(
+                cell_ht,
+                spec.default_ht,
+                spec.dh,
+                spec.row_heights[r0],
+                spec.scale,
+            ),
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.5,
+        });
+    }
+    for (idx, &(ri, ci, cell_ht)) in spec.unmerged_cells.iter().enumerate() {
+        let Some(t) = spec
+            .grid_texts
+            .get(idx)
+            .and_then(|o| o.as_deref())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        out.push(CustomTextSpan {
+            text: t.to_string(),
+            anchor: [
+                0.5 * (grid.xs[ci] + grid.xs[ci + 1]),
+                0.5 * (grid.ys[ri] + grid.ys[ri + 1]),
+            ],
+            height: sheet_text_height(
+                cell_ht,
+                spec.default_ht,
+                spec.dh,
+                spec.row_heights[ri],
+                spec.scale,
+            ),
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.5,
+        });
+    }
+    out
 }
 
 fn decode_sheet(
@@ -532,7 +905,7 @@ fn decode_sheet(
     let fmt = read_sheet_prefix(&mut r, tag)?;
     let is_t5 = tag == LEGACY_TAG_T5;
     let is_ac21 = ver == DxfVersion::AC1021;
-    read_sheet_style(&mut r)?;
+    let default_ht = read_sheet_style(&mut r)?;
     if fmt == 2 && r.read_bits(8)? != 0 {
         return None;
     }
@@ -546,11 +919,11 @@ fn decode_sheet(
     if r.read_bits(8)? != 4 {
         return None;
     }
-    let _dh = read_bd_strict(&mut r)?;
+    let dh = read_bd_strict(&mut r)?;
     if r.read_bits(8)? != 2 || r.read_bits(8)? != fmt || r.read_bit_short()? != 0 || r.read_bits(8)? != fmt {
         return None;
     }
-    read_sheet_style(&mut r)?;
+    let title_ht = read_sheet_style(&mut r)?;
     if fmt == 2 && r.read_bits(8)? != 0 {
         return None;
     }
@@ -558,10 +931,14 @@ fn decode_sheet(
     if r.read_bits(8)? != 1 {
         return None;
     }
-    let _f2 = r.read_bits(8)?;
-    let (n_cols, n_rows) = skip_sheet_defs(&mut r, fmt, is_t5)?;
-    let (merged, mut merged_texts) = read_sheet_merged(&mut r, fmt, is_t5, is_ac21, (n_cols, n_rows))?;
-    let mut grid_texts = Vec::with_capacity(n_rows.saturating_mul(n_cols).min(4096));
+    let f2 = r.read_bits(8)?;
+    let (col_widths, row_heights) = read_sheet_defs(&mut r, fmt, is_t5)?;
+    let (n_cols, n_rows) = (col_widths.len(), row_heights.len());
+    let (merged, mut merged_texts, merged_hts) =
+        read_sheet_merged(&mut r, fmt, is_t5, is_ac21, (n_cols, n_rows))?;
+    let cap = n_rows.saturating_mul(n_cols).min(4096);
+    let mut grid_texts = Vec::with_capacity(cap);
+    let mut unmerged_cells = Vec::with_capacity(cap);
     for ri in 0..n_rows {
         for ci in 0..n_cols {
             let in_merged = merged
@@ -573,7 +950,9 @@ fn decode_sheet(
                     return None;
                 }
             } else {
-                grid_texts.push(read_sheet_cell_v2(&mut r, fmt, is_ac21)?);
+                let (txt, cell_ht) = read_sheet_cell_v2(&mut r, fmt, is_ac21)?;
+                grid_texts.push(txt);
+                unmerged_cells.push((ri, ci, cell_ht));
             }
         }
     }
@@ -596,6 +975,33 @@ fn decode_sheet(
         merged_texts = ss.strings[1..1 + merged.len()].iter().map(|s| clean(s)).collect();
         grid_texts = ss.strings[1 + merged.len()..].iter().map(|s| clean(s)).collect();
     }
+    let grid = build_sheet_grid(&SheetLayoutSpec {
+        origin: [origin[0], origin[1]],
+        scale,
+        f2,
+        dh,
+        col_widths: &col_widths,
+        row_heights: &row_heights,
+        merged: &merged,
+    })?;
+    let detail_polylines = build_sheet_polylines(&grid, f2);
+    let extra_texts = build_sheet_extra_texts(
+        &grid,
+        &SheetTextSpec {
+            f2,
+            dh,
+            scale,
+            default_ht,
+            title_ht,
+            title: title.as_deref(),
+            row_heights: &row_heights,
+            merged: &merged,
+            merged_texts: &merged_texts,
+            merged_hts: &merged_hts,
+            grid_texts: &grid_texts,
+            unmerged_cells: &unmerged_cells,
+        },
+    );
     let mut text_items: Vec<String> = merged_texts.into_iter().flatten().collect();
     text_items.extend(grid_texts.into_iter().flatten());
     let src = if is_ac21 {
@@ -608,6 +1014,8 @@ fn decode_sheet(
     dec.start = Some([origin[0], origin[1]]);
     dec.label = title;
     dec.text_items = text_items;
+    dec.detail_polylines = detail_polylines;
+    dec.extra_texts = extra_texts;
     dec.object_scale = Some(scale);
     dec.object_scale_source = Some("inline_object_scale".to_string());
     dec.properties.insert("rows".to_string(), Some(n_rows.to_string()));
@@ -615,7 +1023,7 @@ fn decode_sheet(
     dec.properties
         .insert("merged_count".to_string(), Some(merged.len().to_string()));
     dec.properties
-        .insert("origin_corner_semantics".to_string(), Some("unverified".to_string()));
+        .insert("origin_corner_semantics".to_string(), Some("top_left".to_string()));
     Some(dec)
 }
 
@@ -631,13 +1039,16 @@ pub fn decode_legacy_tail(
         return None;
     }
     if dxf_name.eq_ignore_ascii_case("TCH_DBHEQUIPMENT") {
-        return decode_dbhequipment(dxf_name, raw, payload_start, version);
+        return decode_dbhequipment(dxf_name, raw, payload_start, version)
+            .or_else(|| decode_tdbx_pt34_modern(dxf_name, raw, payload_start, version));
     }
     if dxf_name.eq_ignore_ascii_case("TCH_CABLETRY") {
-        return decode_cabletry(dxf_name, raw, payload_start, version);
+        return decode_cabletry(dxf_name, raw, payload_start, version)
+            .or_else(|| decode_tdbx_pt34_modern(dxf_name, raw, payload_start, version));
     }
     if dxf_name.eq_ignore_ascii_case("TCH_EFITTING") {
-        return decode_efitting(dxf_name, raw, payload_start, version);
+        return decode_efitting(dxf_name, raw, payload_start, version)
+            .or_else(|| decode_tdbx_pt34_modern(dxf_name, raw, payload_start, version));
     }
     if dxf_name.eq_ignore_ascii_case("TCH_SYMB_SECTION") {
         return decode_symb_section(dxf_name, raw, payload_start, version);
@@ -645,7 +1056,7 @@ pub fn decode_legacy_tail(
     if dxf_name.eq_ignore_ascii_case("TCH_SHEET") {
         return decode_sheet(dxf_name, raw, payload_start, version);
     }
-    None
+    decode_tdbx_pt34_modern(dxf_name, raw, payload_start, version)
 }
 
 #[cfg(test)]
@@ -809,5 +1220,225 @@ mod tests {
             dmp2.properties.get("dim_unit").and_then(|v| v.as_deref()),
             Some("m_mixed_unverified")
         );
+    }
+
+    #[test]
+    fn decodes_sheet_gridlines_merged_edge_suppression_and_f2_zero() {
+        let ps = 8i64;
+        let push_cell = |w: &mut BitWriter, text: &[u8], ht: Option<f64>| {
+            w.push_u8(2); // fmt == 2
+            w.push_u8(0x80);
+            let mask = if ht.is_some() { 0x90 } else { 0x80 };
+            w.push_u8(mask);
+            w.push_bits(0, 2); // code == 0
+            if let Some(h) = ht {
+                w.push_bit_double(h);
+            }
+            w.push_u8(0); // fmt == 2 trailing byte
+            w.push_tv(text);
+        };
+        let build_sheet = |f2: u8| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_T8 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_u8(SLOT_EMPTY as u8);
+            w.push_bits(0x04, 6);
+            w.push_u8(2); // fmt == 2
+            w.push_u8(0x00); // default style mask
+            w.push_u8(0); // fmt == 2 trailing byte
+            for _ in 0..3 {
+                w.push_bits(0, 16);
+                w.push_bit_short(0);
+                w.push_bit_double(0.0);
+            }
+            w.push_bits(0, 16); // _b3_ab
+            w.push_u8(0); // no optional col/lw
+            w.push_u8(4);
+            w.push_bit_double(10.0); // dh
+            w.push_u8(2);
+            w.push_u8(2);
+            w.push_bit_short(0);
+            w.push_u8(2);
+            w.push_u8(0x41); // title style with ht
+            w.push_u8(0); // ah
+            w.push_bit_double(4.5); // title ht
+            w.push_u8(0); // fmt == 2 trailing byte
+            w.push_tv(b"TITLE\0");
+            w.push_u8(1);
+            w.push_u8(f2);
+            // 3 columns: [20, 30, 40] -> scaled widths [2000, 3000, 4000]
+            w.push_bit_short(3);
+            for cw in [20.0, 30.0, 40.0] {
+                w.push_u8(1);
+                w.push_u8(2);
+                w.push_u8(0x00);
+                w.push_u8(0);
+                w.push_u8(0);
+                w.push_u8(0);
+                w.push_u8(0);
+                w.push_bit_double(cw);
+            }
+            // 2 rows: [10, 15] -> scaled heights [1000, 1500]
+            w.push_bit_short(2);
+            for rh in [10.0, 15.0] {
+                w.push_u8(1);
+                w.push_u8(1);
+                w.push_u8(0);
+                w.push_u8(0);
+                w.push_bit_double(rh);
+                w.push_u8(0);
+            }
+            // 1 merged rect covering (0,0)..=(1,1)
+            w.push_bit_short(1);
+            push_cell(&mut w, b"MERGED\0", None);
+            w.push_u8(0); // mf
+            for idx in [0u16, 0, 1, 1] {
+                w.push_bit_short(idx);
+            }
+            // Row-major grid cells: (0,0),(0,1),(1,0),(1,1) reference merged id 1.
+            for ri in 0..2 {
+                for ci in 0..3 {
+                    if ri <= 1 && ci <= 1 {
+                        w.push_u8(0x02);
+                        w.push_bit_short(1);
+                    } else if ri == 0 {
+                        push_cell(&mut w, b"R0C2\0", Some(2.5));
+                    } else {
+                        push_cell(&mut w, b"R1C2\0", None);
+                    }
+                }
+            }
+            w.push_bit_double(0.0); // dt
+            w.push_u8(1);
+            w.push_bit_double(1000.0);
+            w.push_bit_double(5000.0);
+            w.push_bit_double(0.0);
+            w.into_bytes()
+        };
+
+        let d1 = decode_legacy_tail("TCH_SHEET", &build_sheet(1), ps, DxfVersion::AC1018)
+            .expect("sheet with title band");
+        assert_eq!(
+            d1.properties
+                .get("origin_corner_semantics")
+                .and_then(|v| v.as_deref()),
+            Some("top_left")
+        );
+        assert_eq!(d1.label.as_deref(), Some("TITLE"));
+        assert_eq!(d1.text_items, vec!["MERGED", "R0C2", "R1C2"]);
+        // Interior vertical divider x=3000.0 must be fully suppressed.
+        assert!(
+            !d1.detail_polylines.iter().any(|p| {
+                p.points.len() == 2
+                    && (p.points[0][0] - 3000.0).abs() < 1e-9
+                    && (p.points[1][0] - 3000.0).abs() < 1e-9
+            }),
+            "interior vertical divider inside merged cell must be suppressed"
+        );
+        // Interior horizontal divider y=3000.0 must cover only col 2 [6000, 10000].
+        assert!(d1.detail_polylines.iter().any(|p| {
+            p.points == vec![[6000.0, 3000.0], [10000.0, 3000.0]]
+        }));
+        // Title box top sits at y=5000.0, bottom at y=4000.0.
+        assert!(d1.detail_polylines.iter().any(|p| {
+            p.points
+                == vec![
+                    [1000.0, 4000.0],
+                    [1000.0, 5000.0],
+                    [10000.0, 5000.0],
+                    [10000.0, 4000.0],
+                ]
+        }));
+        assert_eq!(d1.extra_texts.len(), 4);
+        assert_eq!(d1.extra_texts[0].text, "TITLE");
+        assert_eq!(d1.extra_texts[0].anchor, [5500.0, 4500.0]);
+        assert_eq!(d1.extra_texts[0].height, 450.0);
+        assert_eq!(d1.extra_texts[1].text, "MERGED");
+        assert_eq!(d1.extra_texts[1].anchor, [3500.0, 2750.0]);
+        assert_eq!(d1.extra_texts[2].text, "R0C2");
+        assert_eq!(d1.extra_texts[2].anchor, [8000.0, 3500.0]);
+        assert_eq!(d1.extra_texts[2].height, 250.0);
+        assert_eq!(d1.extra_texts[3].text, "R1C2");
+        assert_eq!(d1.extra_texts[3].anchor, [8000.0, 2250.0]);
+        assert_eq!(d1.extra_texts[3].height, 450.0);
+
+        // f2 == 0 suppresses title box and title extra_text, keeping grid anchored at y=5000.0.
+        let d0 = decode_legacy_tail("TCH_SHEET", &build_sheet(0), ps, DxfVersion::AC1018)
+            .expect("sheet without title band");
+        assert_eq!(d0.label.as_deref(), Some("TITLE"));
+        assert!(!d0.detail_polylines.iter().any(|p| p.points.len() == 4));
+        assert!(d0.detail_polylines.iter().any(|p| {
+            p.points == vec![[1000.0, 5000.0], [10000.0, 5000.0]]
+        }));
+        assert!(d0.detail_polylines.iter().any(|p| {
+            p.points == vec![[1000.0, 2500.0], [10000.0, 2500.0]]
+        }));
+        assert_eq!(d0.extra_texts.len(), 3);
+        assert_eq!(d0.extra_texts[0].text, "MERGED");
+        assert_eq!(d0.extra_texts[0].anchor, [3500.0, 3750.0]);
+    }
+
+    #[test]
+    fn tdbx_pt34_modern_decodes_six_classes_and_rejects_bad_inputs() {
+        let build = |marker: u64, pts: &[[f64; 3]]| {
+            let mut w = BitWriter::new();
+            w.push_bits(0x0c13, 16);
+            w.push_bits(0, 24);
+            for pt in pts {
+                w.push_bits(marker, 34);
+                for &v in pt {
+                    if v == 0.0 {
+                        w.push_bits(2, 2);
+                    } else if v == 1.0 {
+                        w.push_bits(1, 2);
+                    } else {
+                        w.push_bits(0, 2);
+                        for b in v.to_le_bytes() {
+                            w.push_bits(u64::from(b), 8);
+                        }
+                    }
+                }
+            }
+            w.into_bytes()
+        };
+        let duct_raw = build(
+            TDBX_PT34_MARKER,
+            &[[-2_883_994.0, -12_595_728.6, -1360.0], [-2_884_146.5, -12_595_728.6, -1360.0]],
+        );
+        let duct = decode_legacy_tail("TCH_DBHVACDUCT", &duct_raw, 0, DxfVersion::AC1032)
+            .expect("ac1032 duct");
+        assert_eq!(duct.start, Some([-2_883_994.0, -12_595_728.6]));
+        assert_eq!(duct.end, Some([-2_884_146.5, -12_595_728.6]));
+        assert_eq!(duct.properties.get("p0_z").and_then(|v| v.as_deref()), Some("-1360.000"));
+
+        let eq_raw = build(TDBX_PT34_MARKER, &[[3_395_040.6, -937_547.3, 0.0]]);
+        let eq = decode_legacy_tail("TCH_DBHEQUIPMENT", &eq_raw, 0, DxfVersion::AC1027)
+            .expect("ac1027 dbhequipment");
+        assert_eq!(eq.center, Some([3_395_040.6, -937_547.3]));
+
+        let cb_raw = build(
+            TDBX_PT34_MARKER,
+            &[[3_375_279.7, -748_259.7, 0.0], [3_373_702.2, -749_229.9, 0.0]],
+        );
+        let cb = decode_legacy_tail("TCH_CABLETRY", &cb_raw, 0, DxfVersion::AC1027)
+            .expect("ac1027 cabletry");
+        assert_eq!(cb.start, Some([3_375_279.7, -748_259.7]));
+        assert_eq!(cb.end, Some([3_373_702.2, -749_229.9]));
+
+        let ef_raw = build(TDBX_PT34_MARKER, &[[3_373_269.1, -749_479.9, 0.0]]);
+        assert!(decode_legacy_tail("TCH_EFITTING", &ef_raw, 0, DxfVersion::AC1027).is_some());
+        assert!(decode_legacy_tail("TCH_DBHFITTING", &ef_raw, 0, DxfVersion::AC1032).is_some());
+        assert!(decode_legacy_tail("TCH_HVACDIMENSION", &cb_raw, 0, DxfVersion::AC1024).is_some());
+
+        // AC1027 TCH_HVACDIMENSION stays owned by tarch_legacy_mep (with text/rotation).
+        assert!(decode_legacy_tail("TCH_HVACDIMENSION", &cb_raw, 0, DxfVersion::AC1027).is_none());
+        // Legacy versions and wrong 34-bit marker must be rejected.
+        assert!(decode_legacy_tail("TCH_DBHVACDUCT", &duct_raw, 0, DxfVersion::AC1018).is_none());
+        let bad_marker = build(TDBX_PT34_MARKER ^ 1, &[[-2_883_994.0, -12_595_728.6, 0.0]]);
+        assert!(decode_legacy_tail("TCH_DBHEQUIPMENT", &bad_marker, 0, DxfVersion::AC1032).is_none());
+        // Pair-required class with only 1 point fails closed.
+        assert!(decode_legacy_tail("TCH_CABLETRY", &eq_raw, 0, DxfVersion::AC1027).is_none());
     }
 }

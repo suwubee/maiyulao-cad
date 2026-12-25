@@ -464,8 +464,7 @@ impl CadCompilerHost {
             "query" => {
                 let raw = req_arg_str(args, 0, "query(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_query_in_process(&p, args.get(1).and_then(Value::as_object))
-                    .map(HostReturn::Json)
+                query_file(&p, args.get(1).and_then(Value::as_object)).map(HostReturn::Json)
             }
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
@@ -524,10 +523,12 @@ impl CadCompilerHost {
                 let protect = args.get(3).and_then(Value::as_object);
                 let src_path = self.resolve_str(src_raw)?;
                 let out_path = self.resolve_str(out_raw)?;
+                // Two handles of one path can hold different versions of the file.
+                let snapshot = tx_val.get("snapshot_version").and_then(Value::as_str);
                 let preloaded = self
                     .docs
                     .values()
-                    .find(|d| d.path_str == src_path)
+                    .find(|d| d.path_str == src_path && snapshot.is_some_and(|s| s == d.version.token()))
                     .map(|d| (std::sync::Arc::clone(&d.cached), d.version));
                 let res =
                     commit_edit_in_process(&src_path, tx_val, &out_path, protect, preloaded)?;
@@ -1181,6 +1182,12 @@ pub(super) fn call_inspect_in_process(
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 
+/// `cad.query(path, opts)`: the rows and what is added to them come from one version of the file.
+fn query_file(path: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
+    let layout = opts.and_then(|o| o.get("layout")).and_then(Value::as_str).unwrap_or("auto");
+    crate::with_request_layout_snapshot(path, layout, || call_query_in_process(path, opts))
+}
+
 pub(super) fn call_query_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
@@ -1216,6 +1223,10 @@ pub(super) fn call_query_in_process(
         .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_properties = opts
+        .and_then(|o| o.get("include_properties"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let instances = opts
         .and_then(|o| o.get("instances"))
         .and_then(Value::as_bool)
@@ -1243,11 +1254,13 @@ pub(super) fn call_query_in_process(
         has_like_bbox: false,
         has_instances: instances,
         include_blocks: false,
+        include_properties,
+        all_layouts: layout.eq_ignore_ascii_case("all"),
         has_block: block.is_some(),
         count_only,
         group_by: raw_group,
         offset,
-        is_dir: false,
+        is_dir: Path::new(path).is_dir(),
         has_spatial_filter: bbox.is_some(),
         has_layer_filter: !layers.is_empty(),
         has_type_filter: !etypes.is_empty(),
@@ -1284,7 +1297,8 @@ pub(super) fn call_query_in_process(
         &filter,
         crate::scene_ir::PageCursor::new(offset, limit),
         instances,
-    )?;
+    )?
+    .with_properties(path, layout, include_properties)?;
     if instances {
         let out = page.instances()?;
         serde_json::to_value(out).map_err(|e| e.to_string())
