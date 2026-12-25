@@ -17,4 +17,7 @@ def one(f):
         src = "in" + f.suffix.lower(); shutil.copy(f, pathlib.Path(t) / src)
         print("===", f.name, flush=True)
         save(t, src, "out.dxf"); save(t, src, "copy.dwg"); save(t, src, "re.dwg", "{reencode: true}")
-for f in sorted((root / "public_dwgs").glob("*.dwg")) + [root / "synthetic_parity_ac1032.dwg", root / "torture_master.dxf"]: one(f)
+        for out in ("dxf", "dwg"):
+            v = cli(t, "annotate", src, "-o", "note." + out, "--note", "0,0,CHECK", "--json")
+            print("   annotate ->", out, "ok" if v.get("ok") and "error_code" not in v else "REFUSED " + str(v.get("message") or v)[:300], flush=True)
+for f in [root / "public_dwgs" / "sample_AC1014.dwg", root / "public_dwgs" / "sample_AC1015.dwg"] + sorted(root.glob("*.dxf")): one(f)
