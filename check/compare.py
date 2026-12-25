@@ -126,7 +126,7 @@ def picture(pdf, dpi, box=None, page=1):
     t = time.time() - t
     raw = open(pdf + ".ppm", "rb").read()
     m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", raw)
-    return np.frombuffer(raw[m.end():], np.uint8).astype(int).reshape(-1, 3), t
+    return np.frombuffer(raw[m.end():], np.uint8).reshape(-1, 3), t
 
 
 def drawn(pdf, dpi, box=None, page=1):
@@ -220,12 +220,14 @@ for src in sys.argv[4:]:
         print("    ", verdict)
         w = f"{OUT}/wide.pdf"
         widen(b, w)
-        ta, tb = (min(picture(f, 110)[1] for _ in range(5)) for f in (a, b))
-        print(f"     time to draw: poppler {ta:.2f} -> {tb:.2f} s, mupdf {min(mupdf(a) for _ in range(5)):.3f} -> {min(mupdf(b) for _ in range(5)):.3f} s")
-        for dpi, box in ((110, None), (300, None), (1200, (9000, 6000)), (1200, (4000, 9000)))[: 4 if layout == "Model" else 1]:
+        smaller = sb < 0.99 * sa and layout == "Model"
+        if smaller:
+            ta, tb = (min(picture(f, 110)[1] for _ in range(3)) for f in (a, b))
+            print(f"     time to draw: poppler {ta:.2f} -> {tb:.2f} s, mupdf {min(mupdf(a) for _ in range(3)):.3f} -> {min(mupdf(b) for _ in range(3)):.3f} s")
+        for dpi, box in ((110, None), (300, None), (1200, (9000, 6000)), (1200, (4000, 9000)))[: 4 if smaller else 1]:
             row = []
             for tool in (picture, drawn):
-                p, q, r = (tool(f, dpi, box)[0].astype(int) for f in (a, b, w))
+                p, q, r = (tool(f, dpi, box)[0].astype(np.int16) for f in (a, b, w))
                 far, wide = q - p, r - p
                 row.append(f"{tool.__name__}: lighter {(far.max(1) > 48).sum()} darker {(far.min(1) < -48).sum()}, with wide bounds {(wide.max(1) > 48).sum()} {(wide.min(1) < -48).sum()}, of {len(p)}, dark {(p.min(1) < 128).sum()}")
             print(f"     {dpi} dpi {box or 'page'}:", "; ".join(row))
