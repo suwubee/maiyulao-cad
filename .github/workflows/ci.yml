@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "check/all-open"]
   pull_request:
-    branches: [main]
+    branches: [main, "check/all-open"]
   workflow_dispatch:
     inputs:
       run_macos:
