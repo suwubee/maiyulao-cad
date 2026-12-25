@@ -282,14 +282,54 @@ pub(super) fn save_doc_as_in_process(
         doc.version = DxfVersion::AC1027;
     }
     let is_dwg = format == "dwg";
-    publish_document_checked(
+    let mut degraded: Vec<String> = Vec::new();
+    let allow = opts.and_then(|o| o.get("allow_lossy")).and_then(Value::as_bool).unwrap_or(false);
+    let preflight = crate::writeback::prepare_document_for_write(
+        &mut doc,
+        target,
+        crate::writeback::PreflightOptions { is_dwg_out: is_dwg, has_non_ascii_additions: false, allow_lossy_dwg: allow, strict_lossless: false },
+        &mut degraded,
+    ).map_err(|e| format!("PREFLIGHT {e}"))?;
+    let mut issues = Vec::new();
+    let mut old = String::new();
+    let mut lossy = 0;
+    crate::writeback::publish_document_checked_typed(
         target,
         is_dwg,
         PublishMode::CreateNew,
         None,
         &doc,
-        |read| crate::drawing::validation::verify(&doc, read),
-    )?;
+        |read| {
+            old = crate::drawing::validation::verify(&doc, read).err().unwrap_or_default();
+            let report = crate::writeback::writeback_fidelity_report(&doc, read);
+            lossy = report.lossy_entities_count;
+            issues = report.issues;
+            if let Err(e) = crate::writeback::verify_doc_settings(&doc, read) { issues.push(format!("doc_settings({e})")); }
+            let mut n = 0;
+            for e in doc.entities() {
+                let Some(b) = read.get_entity(e.common().handle) else { continue };
+                let (x, y) = (e.common(), b.common());
+                let mut why = Vec::new();
+                if x.owner_handle != y.owner_handle { why.push("owner".to_owned()); }
+                if x.layer != y.layer { why.push(format!("layer {} {}", x.layer, y.layer)); }
+                if x.color != y.color { why.push(format!("color {:?} {:?}", x.color, y.color)); }
+                if x.color_name != y.color_name { why.push(format!("color_name {:?} {:?}", x.color_name, y.color_name)); }
+                if x.line_weight != y.line_weight { why.push(format!("weight {:?} {:?}", x.line_weight, y.line_weight)); }
+                if x.invisible != y.invisible { why.push("invisible".into()); }
+                if x.transparency != y.transparency { why.push(format!("transparency {:?} {:?}", x.transparency, y.transparency)); }
+                if x.linetype != y.linetype { why.push(format!("linetype {:?} {:?}", x.linetype, y.linetype)); }
+                if x.linetype_scale != y.linetype_scale { why.push("ltscale".into()); }
+                if x.material_handle != y.material_handle { why.push(format!("material {:?} {:?}", x.material_handle, y.material_handle)); }
+                if x.xdictionary_handle != y.xdictionary_handle { why.push(format!("xdict {:?} {:?}", x.xdictionary_handle, y.xdictionary_handle)); }
+                if x.reactors != y.reactors { why.push(format!("reactors {} {}", x.reactors.len(), y.reactors.len())); }
+                if !crate::writeback::same_entity_geometry(&doc, read, e, b) { why.push("geometry".into()); }
+                if !crate::writeback::same_attributes(e, b) { why.push("attributes".into()); }
+                if !why.is_empty() { n += 1; if n <= 12 { issues.push(format!("   {} {:X}: {}", crate::dxftype_name(e), x.handle.value(), why.join("; "))); } }
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("PUBLISH {e}"))?;
     Ok(json!({
         "ok": true,
         "out_path": out_str,
@@ -297,5 +337,7 @@ pub(super) fn save_doc_as_in_process(
         "version": format!("{:?}", doc.version),
         "insertion_units": doc.header.insertion_units,
         "entity_count": doc.entities().count(),
+        "old_check": old, "degraded": degraded, "issues": issues, "lossy": lossy,
+        "omitted": preflight.omitted_arch_records, "warnings": preflight.write_warnings,
     }))
 }

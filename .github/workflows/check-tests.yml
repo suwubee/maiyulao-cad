@@ -1,0 +1,20 @@
+name: saveAs of real drawings
+on:
+  push:
+    branches: ["check/save-as"]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Save the drawings of the repository
+        run: |
+          (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -40)
+          EXE=$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)
+          echo "=== start"; python3 check/run.py "$EXE" tests/fixtures; echo "=== end"
