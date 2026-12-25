@@ -51,7 +51,6 @@ mod page_points;
 mod plot;
 mod publication;
 use layers::Layers;
-use page_points::PagePoints;
 use plot::Plot;
 
 /// Compatibility entry point. PDF fonts now belong to the cached OpenType face.
@@ -126,6 +125,7 @@ fn summary_pdf_bbox(pages: &[PdfPageInfo]) -> Option<[f64; 4]> {
 #[derive(Clone, Copy)]
 struct PdfViewport {
     lineweights: bool,
+    to_scale: bool,
     xmin: f64,
     ymin: f64,
     scale: f64,
@@ -165,6 +165,7 @@ impl PdfViewport {
         let rad = -ucs_deg.to_radians();
         Self {
             lineweights: false,
+            to_scale: false,
             xmin: bbox.0 - (eff_pad_x - pad) / scale,
             ymin: bbox.1 - (eff_pad_y - pad) / scale,
             scale,
@@ -843,7 +844,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
                 .filter(|&(x, y)| x.is_finite() && y.is_finite())
                 .collect();
-            let points = PagePoints::stroke(&raw);
+            let points = self.vp.stroke_points(&raw);
             let mut pb = PathBuilder::new();
             crate::render::for_each_clipped_run(&raw, chunk_closed, clip_rect, |run, keep_closed| {
                 points.add(&mut pb, run);
@@ -1085,7 +1086,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             if clipped.len() < 3 {
                                 continue;
                             }
-                            PagePoints::fill(&clipped).add(&mut bpb, &clipped);
+                            self.vp.fill_points(&clipped).add(&mut bpb, &clipped);
                             bpb.close();
                             any_b = true;
                         }
@@ -1204,7 +1205,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                                     ends.extend([c0, c1]);
                                 }
                             }
-                            let points = PagePoints::stroke(&ends);
+                            let points = self.vp.stroke_points(&ends);
                             let mut pb = PathBuilder::new();
                             for segment in ends.chunks_exact(2) {
                                 points.add(&mut pb, segment);
@@ -1262,7 +1263,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             gx1 = gx1.max(px as f32);
                             gy1 = gy1.max(py as f32);
                         }
-                        PagePoints::fill(&clipped).add(&mut pb, &clipped);
+                        self.vp.fill_points(&clipped).add(&mut pb, &clipped);
                         pb.close();
                         any = true;
                     }

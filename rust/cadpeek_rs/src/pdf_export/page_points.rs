@@ -1,5 +1,7 @@
 //! Page points with three decimals. One step is 0.35 µm on paper. The full `f32` precision makes
 //! the page content of a drawing with many lines up to a third larger and shows nothing more.
+//! A plot to scale keeps the full precision, because people measure in it.
+use super::PdfViewport;
 use krilla::geom::PathBuilder;
 
 const STEPS_PER_PT: f64 = 1000.0;
@@ -8,31 +10,32 @@ const STEPS_PER_PT: f64 = 1000.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PagePoints {
     Rounded,
-    /// Rounding would leave no extent, and krilla does not draw such a path.
     Exact,
 }
 
-impl PagePoints {
-    /// krilla leaves out a stroke that has neither width nor height.
-    pub fn stroke(points: &[(f64, f64)]) -> Self {
+impl PdfViewport {
+    /// krilla leaves out a stroke that has neither width nor height, so do not round to that.
+    pub(super) fn stroke_points(&self, points: &[(f64, f64)]) -> PagePoints {
         let (flat_x, flat_y) = flat(points);
-        Self::exact_if(flat_x && flat_y)
+        self.points(flat_x && flat_y)
     }
 
-    /// krilla leaves out a filled area without width or without height.
-    pub fn fill(points: &[(f64, f64)]) -> Self {
+    /// krilla leaves out a filled area without width or without height, so do not round to that.
+    pub(super) fn fill_points(&self, points: &[(f64, f64)]) -> PagePoints {
         let (flat_x, flat_y) = flat(points);
-        Self::exact_if(flat_x || flat_y)
+        self.points(flat_x || flat_y)
     }
 
-    fn exact_if(exact: bool) -> Self {
-        if exact {
-            Self::Exact
+    fn points(&self, too_small: bool) -> PagePoints {
+        if self.to_scale || too_small {
+            PagePoints::Exact
         } else {
-            Self::Rounded
+            PagePoints::Rounded
         }
     }
+}
 
+impl PagePoints {
     fn at(self, (x, y): (f64, f64)) -> (f32, f32) {
         match self {
             Self::Rounded => (round(x), round(y)),
@@ -41,7 +44,7 @@ impl PagePoints {
     }
 
     /// Add the points as one open subpath.
-    pub fn add(self, path: &mut PathBuilder, points: &[(f64, f64)]) {
+    pub(super) fn add(self, path: &mut PathBuilder, points: &[(f64, f64)]) {
         let Some((&first, rest)) = points.split_first() else {
             return;
         };
@@ -76,10 +79,14 @@ fn flat(points: &[(f64, f64)]) -> (bool, bool) {
 mod tests {
     use super::*;
 
+    fn page() -> PdfViewport {
+        PdfViewport::from_bbox((0.0, 0.0, 420.0, 297.0), 0.0)
+    }
+
     #[test]
     fn points_have_three_decimals() {
         let line = [(239.093_717, 323.258_44), (1141.407_2, -0.000_2)];
-        let points = PagePoints::stroke(&line);
+        let points = page().stroke_points(&line);
         assert_eq!(points.at(line[0]), (239.094, 323.258));
         assert_eq!(points.at(line[1]), (1141.407, 0.0));
     }
@@ -87,13 +94,22 @@ mod tests {
     #[test]
     fn a_shape_smaller_than_a_step_keeps_its_points() {
         let dot = [(600.000_1, 400.000_1), (600.000_4, 400.000_3)];
-        assert_eq!(PagePoints::stroke(&dot), PagePoints::Exact);
-        assert_eq!(PagePoints::fill(&dot), PagePoints::Exact);
+        assert_eq!(page().stroke_points(&dot), PagePoints::Exact);
+        assert_eq!(page().fill_points(&dot), PagePoints::Exact);
 
         // A line may be flat, a filled strip may not.
         let strip = [(10.0, 5.0), (90.0, 5.0), (90.0, 5.000_4), (10.0, 5.000_4)];
-        assert_eq!(PagePoints::stroke(&strip), PagePoints::Rounded);
-        assert_eq!(PagePoints::fill(&strip), PagePoints::Exact);
-        assert_eq!(PagePoints::fill(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]), PagePoints::Rounded);
+        assert_eq!(page().stroke_points(&strip), PagePoints::Rounded);
+        assert_eq!(page().fill_points(&strip), PagePoints::Exact);
+        let triangle = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)];
+        assert_eq!(page().fill_points(&triangle), PagePoints::Rounded);
+    }
+
+    #[test]
+    fn a_plot_to_scale_keeps_its_points() {
+        let plot = PdfViewport { to_scale: true, ..page() };
+        let line = [(0.0, 0.0), (239.093_717, 323.258_44)];
+        assert_eq!(plot.stroke_points(&line), PagePoints::Exact);
+        assert_eq!(plot.fill_points(&line), PagePoints::Exact);
     }
 }

@@ -54,7 +54,7 @@ jobs:
           run() { echo "--- $1"; cargo nextest run --locked --cargo-profile ci --no-default-features --features cli --no-fail-fast --lib -E 'test(pdf_export)' 2>&1 | grep -E "PASS|FAIL|Summary|^error|panicked|-->" | sort | uniq | tail -40 || true; }
           echo "=== start"
           run change
-          sed -i 's/        if exact {/        if exact || true {/' $F; run "as main"
+          sed -i 's/if self.to_scale || too_small {/if self.to_scale || too_small || true {/' $F; cmp $F /tmp/keep.rs && echo "NOT CHANGED"; run "as main"
           cp /tmp/keep.rs $F
-          sed -i 's/        if exact {/        if exact \&\& false {/' $F; run "always rounded"
+          sed -i 's/if self.to_scale || too_small {/if self.to_scale {/' $F; cmp $F /tmp/keep.rs && echo "NOT CHANGED"; run "always rounded"
           echo "=== end"
