@@ -324,7 +324,27 @@ pub(super) fn save_doc_as_in_process(
                 if x.reactors != y.reactors { why.push(format!("reactors {} {}", x.reactors.len(), y.reactors.len())); }
                 if !crate::writeback::same_entity_geometry(&doc, read, e, b) { why.push("geometry".into()); }
                 if !crate::writeback::same_attributes(e, b) { why.push("attributes".into()); }
-                if !why.is_empty() { n += 1; if n <= 12 { issues.push(format!("   {} {:X}: {}", crate::dxftype_name(e), x.handle.value(), why.join("; "))); } }
+                if !why.is_empty() {
+                    n += 1;
+                    if n <= 12 {
+                        issues.push(format!("   {} {:X}: {}", crate::dxftype_name(e), x.handle.value(), why.join("; ")));
+                        issues.extend(field_changes(&format!("{e:#?}"), &format!("{b:#?}")));
+                    }
+                }
+            }
+            for l in doc.layers.iter() {
+                if let Some(m) = read.layers.get(&l.name) {
+                    let changed = field_changes(&format!("{l:#?}"), &format!("{m:#?}"));
+                    if !changed.is_empty() { issues.push(format!("   LAYER {}", l.name)); issues.extend(changed); }
+                }
+            }
+            for r in doc.block_records.iter() {
+                match read.block_records.iter().find(|x| x.handle == r.handle) {
+                    None => issues.push(format!("   BLOCK {} {:?} gone", r.name, r.handle)),
+                    Some(x) if x.name != r.name || x.flags.anonymous != r.flags.anonymous =>
+                        issues.push(format!("   BLOCK {} {} -> {} {}", r.name, r.flags.anonymous, x.name, x.flags.anonymous)),
+                    _ => {}
+                }
             }
             Ok(())
         },
@@ -340,4 +360,15 @@ pub(super) fn save_doc_as_in_process(
         "old_check": old, "degraded": degraded, "issues": issues, "lossy": lossy,
         "omitted": preflight.omitted_arch_records, "warnings": preflight.write_warnings,
     }))
+}
+
+/// Lines of the debug text that differ, with the line before them when it names the field.
+fn field_changes(a: &str, b: &str) -> Vec<String> {
+    let (x, y): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+    if x.len() != y.len() {
+        let only = |p: &[&str], q: &[&str]| p.iter().filter(|l| !q.contains(l)).take(8).map(|l| l.trim().to_owned()).collect::<Vec<_>>().join(" ");
+        return vec![format!("       lines {} {}: before [{}] after [{}]", x.len(), y.len(), only(&x, &y), only(&y, &x))];
+    }
+    (0..x.len()).filter(|&i| x[i] != y[i]).take(10)
+        .map(|i| format!("       {} | {} -> {}", if i > 0 { x[i - 1].trim() } else { "" }, x[i].trim(), y[i].trim())).collect()
 }

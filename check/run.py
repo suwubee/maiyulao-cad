@@ -11,7 +11,7 @@ def save(t, a, b, lossy):
     if not isinstance(r, dict):
         print("  ", a, "->", b, lossy, "FAILED", str(v.get("message") or v)[:420], flush=True); return False
     print("  ", a, "->", b, lossy, r["version"], "| old check:", r["old_check"] or "passed", "| lossy", r["lossy"], "omitted", r["omitted"], "degraded", r["degraded"], flush=True)
-    for w in r["warnings"][:4] + r["issues"]: print("        ", w[:260])
+    for w in r["warnings"][:4] + r["issues"]: print("        ", w[:420])
     return True
 def diff(t, a, b):
     v = cli(t, "diff", a, b, "--layout", "Model", "--json")
@@ -31,4 +31,4 @@ def one(f):
             print("   annotate ->", out, "ok" if v.get("ok") and "error_code" not in v else "REFUSED " + str(v.get("message"))[:300], v.get("degraded_reasons"), [w[:160] for w in (v.get("write_warnings") or [])[:8]], flush=True)
         if (pathlib.Path(t) / "out.dxf").exists() and src.endswith("dwg"):
             if save(t, "out.dxf", "back.dwg", "false") or save(t, "out.dxf", "back.dwg", "true"): diff(t, src, "back.dwg")
-for f in sorted((root / "public_dwgs").glob("*.dwg")) + [root / "synthetic_parity_ac1032.dwg", root / "torture_master.dxf"]: one(f)
+for f in [root / "public_dwgs" / "sample_AC1014.dwg", root / "torture_master.dxf"] + sorted(root.glob("*.dxf")): one(f)
