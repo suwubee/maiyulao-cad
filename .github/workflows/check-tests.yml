@@ -33,29 +33,5 @@ jobs:
           pip install -q pikepdf numpy ezdxf pymupdf 2>&1 | tail -1
           mkdir -p drawings && python3 check/plan.py drawings
           echo "=== start"
-          python3 check/compare.py "$PWD/exe/before" "$PWD/exe/after" out drawings/*.dxf $(find tests/fixtures -name '*.dwg' -o -name '*.dxf' | sort) 2>&1
-          echo "=== end"
-  tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    env:
-      RUSTFLAGS: --cap-lints=warn
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - uses: taiki-e/install-action@nextest
-      - name: The tests with the change, and with parts of it broken
-        run: |
-          cd rust/cadpeek_rs
-          F=src/pdf_export/block_parts.rs
-          cp $F /tmp/keep.rs
-          run() { echo "--- $1"; cargo nextest run --locked --cargo-profile ci --no-default-features --features cli --no-fail-fast --lib -E 'test(pdf_export)' 2>&1 | grep -E "PASS|FAIL|Summary|^error|^warning|panicked|-->" -A3 | tail -70 || true; }
-          broken() { cmp -s $F /tmp/keep.rs && echo "NOT CHANGED: $1"; run "$1"; cp /tmp/keep.rs $F; }
-          echo "=== start"
-          run change
-          sed -i 's/if vp.to_scale {/if false {/' $F; broken "forms in a plot to scale"
-          sed -i 's/&& (a.style_id() == b.style_id() || layer(a) == layer(b))//' $F; broken "one part for all layers"
-          sed -i 's/Transform::from_row(a, b, c, d, e, f)/Transform::from_row(a, c, b, d, e, f)/' $F; broken "turned the wrong way"
-          cp src/pdf_export/layers.rs /tmp/layers.rs
-          sed -i 's/super::block_parts::leave_room(&mut pdf);//' src/pdf_export/layers.rs; cmp -s src/pdf_export/layers.rs /tmp/layers.rs && echo "NOT CHANGED: room"; run "no room around a form"; cp /tmp/layers.rs src/pdf_export/layers.rs
+          python3 -u check/compare.py "$PWD/exe/before" "$PWD/exe/after" out drawings/*.dxf $(find tests/fixtures -name '*.dwg' -o -name '*.dxf' | sort) 2>&1
           echo "=== end"
