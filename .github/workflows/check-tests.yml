@@ -1,0 +1,39 @@
+name: Diff of linetype and lineweight, with and without the change
+on:
+  push:
+    branches: ["check/diff-style"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [change, main]
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Put the source of main back under the new tests
+        if: matrix.source == 'main'
+        run: git checkout -q ef28f63d -- rust/cadpeek_rs/src rust/crates
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Compare the public drawings
+        run: |
+          (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -20)
+          EXE=$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)
+          python3 check/run.py "$EXE" tests/fixtures/public_dwgs
+      - name: Run the tests about diff and edits
+        id: tests
+        continue-on-error: true
+        run: |
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-fail-fast --color never -p maiyulao-cad --no-default-features --features cli \
+            -E 'binary(/closed_world|diff|properties/) or test(/diff/)' 2>&1 | tee out.txt; code=${PIPESTATUS[0]}
+          echo "=== failed tests"; grep -E "^ +FAIL" out.txt | sed -E 's/\[[^]]*\]//' | sort -u; grep -E "Summary" out.txt; echo "=== end"
+          exit $code
