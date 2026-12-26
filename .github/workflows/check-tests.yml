@@ -1,0 +1,21 @@
+name: Kinds of splines
+on:
+  push:
+    branches: ["check/spline-kinds"]
+permissions:
+  contents: read
+jobs:
+  kinds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Tests
+        run: |
+          echo "=== start"
+          cd rust/cadpeek_rs
+          cargo test --locked --profile ci --no-default-features --features cli --lib check_spline_kinds -- --nocapture 2>&1 | grep -E "KINDS|^error|panicked|test result" -A6 | tail -120 || true
+          echo "=== end"

@@ -62,6 +62,18 @@ pub struct SplinePart {
 }
 
 impl SplinePart {
+    #[doc(hidden)]
+    pub fn check_kinds(&self) -> String {
+        let mut kinds: Vec<_> = self.parameters.spans.iter().map(|s| match &s.geometry {
+            SpanGeometry::Polynomial(PathSeg::Line(_)) => "line",
+            SpanGeometry::Polynomial(_) => "curve",
+            SpanGeometry::Weighted(_) => "weighted",
+            SpanGeometry::Unavailable => "unavailable",
+        }).collect();
+        kinds.sort();
+        kinds.dedup();
+        kinds.join("+")
+    }
     /// The curve itself instead of samples on it, one cubic for each span. `None` if a span is
     /// rational, has a degree above 3 or no length. Lines gain nothing as cubics.
     pub fn cubics(&self) -> Option<Vec<CubicBez>> {

@@ -6710,6 +6710,33 @@ mod tests {
         assert_eq!([closed[2][0], closed[2][3]], [[15., 3.], [0., 0.]]);
     }
 
+    #[test]
+    fn check_spline_kinds() {
+        for name in ["canteen.dwg", "xref_office/new-office-layout-with-xref.dwg"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/public_dwgs").join(name);
+            let (doc, _) = crate::doc_loader::load_cad_doc(&path).unwrap();
+            let mut groups = std::collections::BTreeMap::<String, (usize, usize, usize)>::new();
+            let mut plans = cad_kernel::curves::SplinePlans::new(1 << 20);
+            for e in doc.entities() {
+                let EntityType::Spline(sp) = e else { continue };
+                let weighted = sp.weights.iter().any(|w| *w != sp.weights[0]);
+                let pts = if sp.control_points.is_empty() { &sp.fit_points } else { &sp.control_points };
+                let repeated = pts.windows(2).any(|w| w[0] == w[1]);
+                let same_xy = pts.windows(2).any(|w| (w[0].x, w[0].y) == (w[1].x, w[1].y));
+                let label = format!("degree {} control {} weighted {weighted} repeated {repeated} same xy {same_xy}", sp.degree, !sp.control_points.is_empty());
+                match plans.display_parts(sp, true, |p| p) {
+                    Err(e) => groups.entry(format!("{label}: error {e:?}")).or_default().0 += 1,
+                    Ok(parts) => for part in parts {
+                        let g = groups.entry(format!("{label}: {} cubics {}", part.check_kinds(), part.cubics().is_some())).or_default();
+                        g.0 += 1; g.1 += part.points.len(); g.2 += part.parameters.spans.len();
+                    },
+                }
+            }
+            println!("KINDS {name}");
+            for (k, (n, points, spans)) in groups { println!("KINDS   {n} splines, {points} points, {spans} spans: {k}"); }
+        }
+    }
+
     fn test_context(doc: &CadDocument) -> RichBuildCtx<'_> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
         let parent_path = Path::new("test.dxf");
