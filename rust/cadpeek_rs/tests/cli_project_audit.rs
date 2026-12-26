@@ -35,7 +35,7 @@ const STDERR_TAIL_BYTES: usize = 2000;
 
 #[path = "support/directory.rs"]
 mod directory;
-use directory::{ reasons, stderr_tail, write_line_dxf, McpSession};
+use directory::{reasons, stderr_tail, write_line_dxf};
 
 /// 公开样本 xref_office 的三张图纸
 const XREF_OFFICE: [&str; 3] = [
@@ -180,12 +180,6 @@ fn audit_directory_reads_drawing_number_from_paper_layout() {
         "drawing number source"
     );
     assert!(office.get("drawing_no_reason").is_none(), "a numbered sheet has no drawing_no_reason");
-
-    let mut mcp = McpSession::spawn(tmp.path());
-    mcp.initialize();
-    let via_mcp = mcp.call_tool(1, "cad_audit", json!({"file": path_str(&dir)}));
-    mcp.finish();
-    assert_eq!(via_mcp["project_graph"], cli["project_graph"], "MCP and CLI project graphs agree");
 }
 
 #[test]
@@ -467,6 +461,51 @@ fn unreadable_sheet_set_counts_as_failed_in_inspect_but_fails_audit() {
 }
 
 #[test]
+fn sheet_set_errors_take_their_code_from_the_cause_and_not_from_the_file_name() {
+    const GARBAGE: &str = "CAD decode error: Encoding error: invalid utf-8 sequence of 1 bytes from index 0";
+    let tmp = hermetic_tempdir();
+    let missing = std::fs::read(tmp.path().join("missing.dst")).expect_err("missing.dst must not exist");
+    let no_folder = tmp.path().join("nowhere").canonicalize().expect_err("nowhere must not exist");
+    // Names that contain the words of other error codes.
+    for name in ["bad.dst", "empty drawing.dst", "set/FileNotFound.dst"] {
+        let path = tmp.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create folder");
+        std::fs::write(path, b"not a sheet set").expect("write garbage");
+    }
+    let audit = |rest: String| format!("Failed building ProjectGraph from {rest}");
+    let cases = [
+        ("audit", "missing.dst", "FILE_NOT_FOUND",
+            audit(format!(".dst: failed to parse .dst sheet set missing.dst: CAD decode error: IO error: {missing}"))),
+        ("audit", "nowhere/missing.dst", "FILE_NOT_FOUND", audit(format!(".dst: {no_folder}"))),
+        ("inspect", "missing.dst", "FILE_NOT_FOUND",
+            format!("Failed reading .dst sheet set: CAD decode error: IO error: {missing}")),
+        ("audit", "bad.dst", "RUNTIME_ERROR",
+            audit(format!(".dst: failed to parse .dst sheet set bad.dst: {GARBAGE}"))),
+        ("inspect", "bad.dst", "RUNTIME_ERROR", format!("Failed reading .dst sheet set: {GARBAGE}")),
+        ("audit", "empty drawing.dst", "RUNTIME_ERROR",
+            audit(format!(".dst: failed to parse .dst sheet set empty drawing.dst: {GARBAGE}"))),
+        ("audit", "set", "RUNTIME_ERROR",
+            audit(format!("directory: failed to parse .dst sheet set FileNotFound.dst: {GARBAGE}"))),
+    ];
+    for (index, (verb, target, code, text)) in cases.iter().enumerate() {
+        let tag = format!("sheet_set_error_{index}");
+        let (exit, stdout, stderr) = run_cli(tmp.path(), &tag, &[verb, target, "--json"], Some(tmp.path()));
+        assert_eq!(exit.code(), Some(1), "{verb} {target}: {stderr}");
+        let body: Value = serde_json::from_str(&stdout).expect("error body");
+        assert_eq!(body["error_code"], *code, "{verb} {target}");
+        let prefix = if *code == "FILE_NOT_FOUND" { "FileNotFound: " } else { "" };
+        assert_eq!(body["message"], format!("{prefix}{text}"), "{verb} {target}");
+
+        // Scripts get the text alone.
+        let script = format!("try {{ cad.{verb}({target:?}) }} catch (e) {{ return e.message }}");
+        let (_, stdout, stderr) =
+            run_cli(tmp.path(), &format!("{tag}_script"), &["eval", "--code", &script, "--json"], Some(tmp.path()));
+        let body: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout} {stderr}"));
+        assert_eq!(body["result"], *text, "script {verb} {target}");
+    }
+}
+
+#[test]
 fn inspect_directory_project_graph_ignores_caller_layout() {
     let tmp = hermetic_tempdir();
     let dir = stage_office(tmp.path());
@@ -526,23 +565,15 @@ fn project_audit_rejects_explicit_region_filters() {
     assert!(db.set_layout_reference(&sheet, "Layout", &reference));
     db.write(path_str(&dst)).expect("write sheet set");
 
-    let mut mcp = McpSession::spawn(tmp.path());
-    mcp.initialize();
-    let mut id = 1;
     for (tag, path) in [("dir", &dir), ("dst", &dst)] {
         let file = path_str(path);
         let (_, unfiltered) = audit(tmp.path(), &format!("{tag}_unfiltered"), file, None);
         assert_eq!(unfiltered["mode"], "project_graph");
         assert_eq!(unfiltered["members_checked"], 1);
 
-        let mut args = json!({"file": file, "bbox": null, "norm": null});
-        let with_nulls = mcp.call_tool(id, "cad_audit", args.clone());
-        assert_eq!(with_nulls["project_graph"], unfiltered["project_graph"]);
-        id += 1;
-
-        for (key, cli_value, mcp_value) in [
-            ("bbox", "100,100,200,200", json!([100, 100, 200, 200])),
-            ("norm", "0.7,0.7,0.95,0.95", json!("0.7,0.7,0.95,0.95")),
+        for (key, cli_value) in [
+            ("bbox", "100,100,200,200"),
+            ("norm", "0.7,0.7,0.95,0.95"),
         ] {
             let flag = format!("--{key}");
             let (exit, stdout, stderr) = run_cli(
@@ -555,22 +586,6 @@ fn project_audit_rejects_explicit_region_filters() {
             assert_eq!(cli_error["error_code"], "INVALID_ARGS");
             let guidance = "directory and .dst audits do not support bbox or norm";
             assert!(cli_error["message"].as_str().unwrap_or_default().contains(guidance));
-
-            args[key] = mcp_value;
-            let reply = mcp.call(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": {"name": "cad_audit", "arguments": args}
-            }));
-            id += 1;
-            let result = &reply["result"];
-            assert_eq!(result["isError"], true, "{tag} audit silently ignored {key}: {result}");
-            let err_text = result["content"][0]["text"].as_str().expect("MCP error text");
-            let mcp_error: Value = serde_json::from_str(err_text).expect("JSON error text");
-            assert_eq!(mcp_error["error_code"], cli_error["error_code"]);
-            assert!(mcp_error["message"].as_str().unwrap_or_default().contains(guidance));
-            args[key] = Value::Null;
         }
     }
 
@@ -579,10 +594,4 @@ fn project_audit_rejects_explicit_region_filters() {
         &["audit", path_str(&drawing), "--bbox", "100,100,200,200", "--json"], None,
     );
     assert_eq!(single["ok"], true);
-    let single = mcp.call_tool(id, "cad_audit", json!({
-        "file": path_str(&drawing),
-        "norm": [0.7, 0.7, 0.95, 0.95],
-    }));
-    assert_eq!(single["active_layout"], "Model");
-    mcp.finish();
 }

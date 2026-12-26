@@ -14,8 +14,6 @@ pub mod cad_protocol;
 pub(crate) mod cad_recover;
 pub use cad_runtime::cad_flow_step;
 pub use cad_runtime::cad_trace;
-#[cfg(feature = "cli")]
-pub mod cli_schema;
 #[cfg(feature = "agent-compiler")]
 pub mod compiler_host;
 pub use cad_render_assets::ctb;
@@ -45,6 +43,7 @@ pub mod pdf_export;
 pub(crate) mod pdf_guard;
 pub(crate) mod pdf_images;
 pub(crate) mod pdf_ingest;
+pub(crate) mod pdf_patterns;
 pub mod project_audit;
 pub(crate) use cad_runtime::presentation;
 pub mod render;
@@ -189,6 +188,8 @@ pub mod scene_ir {
     mod mixed_gap_tests;
     #[cfg(test)]
     mod cross_layer_tests;
+    #[cfg(test)]
+    pub(crate) use cross_layer_tests::add_xclip_to_insert;
 }
 
 /// Custom-object protocol facade preserving lazy domain-hook registration for direct callers.
