@@ -1,0 +1,47 @@
+name: Size of the PDF in v13
+on:
+  push:
+    branches: ["check/pdf-size-v13"]
+permissions:
+  contents: read
+jobs:
+  sizes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Build
+        run: |
+          mkdir -p exe
+          build() { (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | grep -E "^(error|warning)|Finished" -A8 | tail -70); cp "$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)" "exe/$1"; }
+          echo "=== build"; build fix; echo "=== built"
+          git checkout -q 7827729b; build main
+          git checkout -q 9f70e8d8b659e976ff2667353367967ec7fb0bcf; build old
+          git checkout -q "$GITHUB_SHA"
+      - name: Compare
+        run: |
+          pip install -q pikepdf numpy pymupdf 2>&1 | tail -1
+          echo "=== start"
+          python3 -u check/compare.py "$PWD/exe/old" "$PWD/exe/main" "$PWD/exe/fix" 2>&1
+          echo "=== end"
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@nextest
+      - name: Tests
+        run: |
+          echo "=== tests"
+          (cd rust/crates/cad-kernel && cargo test spline curves 2>&1 | grep -E "^error|test result|FAILED|panicked|display_parts" -A6 | tail -60) || true
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --cargo-profile ci --no-default-features --features cli --no-fail-fast --lib -E 'test(pdf) | test(rich_ir) | test(spline)' 2>&1 | grep -E "FAIL|Summary|^error|panicked|curve_for_each|long_span|closing_line" -A8 | tail -120 || true
+          echo "=== tests end"
