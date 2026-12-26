@@ -24,7 +24,7 @@ jobs:
           build() { (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | grep -E "^error|^warning: unused|^ *-->|Finished" -A8 | tail -80); cp "$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)" "exe/$1"; }
           build after
           git checkout -q -- rust
-          git checkout -q 4dc3cea3a64eb788314d096d877b8a7657f79299 -- rust/cadpeek_rs/src
+          git checkout -q a232a96047d9e39c089cad95c64cc54c4f188b42 -- rust/cadpeek_rs/src
           rm $F
           build before
       - name: Compare
