@@ -100,13 +100,15 @@ test('a pattern has the lines it should have, and a corner is trimmed', { timeou
   // Next to the sheet, but not so far that the picture leaves small parts out.
   const [x, y] = [1000, 0]
   const square = [[x, y], [x + 100, y], [x + 100, y + 100], [x, y + 100]]
-  const fill = { type: 'hatch', points: square, bulges: [0, 0, 0, 0], holes: [], hole_bulges: [], pattern: 'ANSI31', pattern_scale: 4, pattern_angle: 0 }
+  // This DWG has $MEASUREMENT=0 (imperial patterns) even though $INSUNITS=4 (mm).
+  // Convert the 1/8-inch ANSI31 spacing to millimetres for the 4x pattern.
+  const fill = { type: 'hatch', points: square, bulges: [0, 0, 0, 0], holes: [], hole_bulges: [], pattern: 'ANSI31', pattern_scale: 4 * 25.4, pattern_angle: 0 }
   const lines = [{ type: 'line', from: [x + 0.3, y + 200.1], to: [x + 90.3, y + 260.1] }, { type: 'line', from: [x + 10.3, y + 256.7], to: [x + 70.3, y + 196.7] }]
   const made = await edit(doc.id, { op: 'add', layer: '0', shapes: [fill, ...lines] })
 
   const { svg } = await get<Drawing>(`/docs/${made.doc.id}/drawing?layout=Model`)
   const strokes = Math.max(...[...svg.matchAll(/ d="([^"]*)"/g)].map(([, d]) => (/^(M[\d.\s-]+L[\d.\s-]+)+$/.test(d!) ? d!.split('M').length - 1 : 0)))
-  // The lines of ANSI31 are 3.175 apart, times 4, along a diagonal of 141.4.
+  // The 100 mm square spans 141.4 mm across lines spaced 12.7 mm apart.
   assert.ok(strokes >= 10 && strokes <= 12, `${strokes} lines`)
 
   const near = async (id: string) => (await get<{ entities: Entity[] }>(`/docs/${id}/at?layout=Model&bbox=${x},${y + 190},${x + 100},${y + 270}`)).entities.filter(({ etype }) => etype === 'LINE')
@@ -121,6 +123,21 @@ test('a pattern has the lines it should have, and a corner is trimmed', { timeou
   // Both lines end at the crossing, and the helper lines are gone.
   assert.equal(rest.length, 2)
   assert.ok(rest.every(({ bbox }) => Math.abs(bbox[2] - meet[0]!) < 0.01))
+})
+
+test('a text with several lines is still there after saving and opening again', { timeout: 60_000 }, async () => {
+  const doc = await open('title_block-iso.dwg')
+  const value = 'First {line}\n第二行 \\P\n\n2^16 50%'
+  const shapes = [{ type: 'mtext', at: [1000, 0], value, height: 5, width: 200 }]
+  const made = (await (await post(`/docs/${doc.id}/edit`, { action: { op: 'add', layer: '0', color: 1, shapes }, targets: [] })).json()) as EditResult
+  const saved = await (await post(`/docs/${made.doc.id}/export`, { kind: 'drawing', layout: 'Model', notes: [], includeAudit: false })).arrayBuffer()
+  const again = (await (await ask('/docs?name=again.dwg', { method: 'POST', body: saved })).json()) as Doc
+  const { entities } = await get<{ entities: Entity[] }>(`/docs/${again.id}/at?layout=Model&bbox=900,-100,1300,200&many=1`)
+  assert.deepEqual(entities.map(({ etype }) => etype), ['MTEXT'])
+  // `query` leaves the empty line out, but the file has it.
+  assert.equal(entities[0]!.text, value.replace('\n\n', '\n'))
+  const { own } = await get<Properties>(`/docs/${again.id}/properties`)
+  assert.equal(own[entities[0]!.handle_hex]?.text, value)
 })
 
 test('every drawing is deleted when the program is stopped', { timeout: 20_000, skip: process.platform === 'win32' && 'Windows has no SIGTERM' }, async () => {

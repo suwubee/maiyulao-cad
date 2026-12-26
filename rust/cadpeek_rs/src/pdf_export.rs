@@ -17,8 +17,8 @@ use crate::render::{
     LinetypeScaleCtx, MissingGlyphsReport, PaletteLut, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
-    RichPrimitive, RichSceneIR, StyleEntry,
+    build_rich_scene_ir_prepared_with_origins, ClipRegion, PreparedLayout, RichBuildOptions,
+    RichFillRule, RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
     build_layer_states, collect_layouts, entity_blocks_container, entity_is_visible, layout_entities,
@@ -43,13 +43,16 @@ use krilla::Document;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+mod block_parts;
 mod layers;
 mod page_points;
 mod plot;
 mod publication;
+use block_parts::BlockParts;
 use layers::Layers;
 use plot::Plot;
 
@@ -75,6 +78,8 @@ pub struct PdfPageInfo {
     pub(crate) cycle_refs_count: usize,
     #[serde(skip)]
     pub(crate) depth_truncated_count: usize,
+    #[serde(skip)]
+    pub(crate) vp_mm_per_pt: Option<f64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -277,6 +282,7 @@ struct PdfEmitter<'a, 'b> {
     /// promote symbols occurring >= 3 times into a shared `krilla::Graphic`).
     graphic_freq: HashMap<PdfGraphicKey, usize>,
     graphic_cache: HashMap<PdfGraphicKey, Graphic>,
+    parts: BlockParts,
     drawn: usize,
     text_drawn: usize,
     layers: &'b mut Layers,
@@ -422,6 +428,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             clip_paths,
             graphic_freq,
             graphic_cache: HashMap::new(),
+            // The bounds of a form are only corrected together with the layers.
+            parts: if layers.enabled() { BlockParts::find(ir, &vp) } else { BlockParts::default() },
             drawn: 0,
             text_drawn: 0,
             layers,
@@ -959,12 +967,19 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
-    fn emit_all(&mut self) {
+    fn emit_all(&mut self, shapes: Range<usize>) {
         let bg_rgb = match self.lut.theme {
             ThemeMode::Dark => (20, 24, 30),
             ThemeMode::Light | ThemeMode::Bw => (255, 255, 255),
         };
-        for prim in &self.ir.primitives {
+        let mut next = shapes.start;
+        while next < shapes.end {
+            if let Some(end) = self.draw_block_part(next) {
+                next = end;
+                continue;
+            }
+            let prim = &self.ir.primitives[next];
+            next += 1;
             let Some(style) = self.ir.styles.get(prim.style_id()) else {
                 continue;
             };
@@ -1510,7 +1525,7 @@ fn render_prepared_into_pdf_doc(
         skip_acis_wireframe: false,
         shaded_3d_handles: None,
     };
-    let ir = build_rich_scene_ir_prepared_with_font(
+    let ir = build_rich_scene_ir_prepared_with_origins(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
     ir.check_text_layout()?;
@@ -1579,7 +1594,7 @@ fn render_prepared_into_pdf_doc(
             layers,
             plot,
         );
-        emitter.emit_all();
+        emitter.emit_all(0..ir.primitives.len());
 
         for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
             let (px0, py0) = emitter.vp.world_to_pt(rx0, ry0);
@@ -1613,6 +1628,7 @@ fn render_prepared_into_pdf_doc(
 
     surface.finish();
     page.finish();
+    let vp_mm_per_pt = compute_page_vp_mm_per_pt(doc, &prepared.raw_layout, vp.scale);
 
     Ok(PdfPageInfo {
         physical_plot: plot.is_some(),
@@ -1632,7 +1648,17 @@ fn render_prepared_into_pdf_doc(
         missing_glyphs,
         cycle_refs_count: ir.cycle_refs_count,
         depth_truncated_count: ir.depth_truncated_count,
+        vp_mm_per_pt,
     })
+}
+
+fn compute_page_vp_mm_per_pt(doc: &CadDocument, raw_layout: &str, pt_per_unit: f64) -> Option<f64> {
+    if !raw_layout.eq_ignore_ascii_case("Model") || !pt_per_unit.is_finite() || pt_per_unit <= 1e-12 {
+        return None;
+    }
+    let mm_per_unit = crate::scene_ir::resolve_drawing_units(doc).to_mm?;
+    let mm_per_pt = mm_per_unit / pt_per_unit;
+    (mm_per_pt.is_finite() && mm_per_pt > 0.0).then_some(mm_per_pt)
 }
 
 fn attach_page_outlines(pdf_doc: &mut Document, pages: &[PdfPageInfo]) {
@@ -1718,7 +1744,7 @@ fn finish_pdf(
         cycle_total,
         depth_total,
     );
-    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), pages.len(), pdf_layers, doc, &mut degraded_reasons)?;
+    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), &pages, pdf_layers, doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
     let missing_glyphs = merge_missing_glyphs(
         pages.iter().filter_map(|p| p.missing_glyphs.clone()),
@@ -2144,7 +2170,15 @@ pub fn export_diff_redline_pdf(
         info.cycle_refs_count,
         info.depth_truncated_count,
     );
-    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), 1, &pdf_layers, &doc, &mut degraded_reasons)?;
+    let size_kb = publication::finish(
+        pdf_doc,
+        path,
+        Path::new(out_path_str),
+        std::slice::from_ref(&info),
+        &pdf_layers,
+        &doc,
+        &mut degraded_reasons,
+    )?;
     let missing_glyphs = info.missing_glyphs.clone();
     let bbox = Some(info.bbox);
     let degraded = !degraded_reasons.is_empty();
