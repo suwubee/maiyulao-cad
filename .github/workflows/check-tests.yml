@@ -1,0 +1,24 @@
+name: All tests of the spline change
+on:
+  push:
+    branches: ["check/spline-tests"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@nextest
+      - name: Tests
+        run: |
+          echo "=== start"
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli > a.txt 2>&1 || true
+          cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
+          grep -hE "^error|panicked|Summary|FAIL|spline" -A3 a.txt b.txt | grep -vE "^--$" | tail -150
+          echo "=== end"
