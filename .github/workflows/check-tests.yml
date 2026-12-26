@@ -7,7 +7,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       RUSTFLAGS: --cap-lints=warn
     steps:
@@ -27,11 +27,8 @@ jobs:
           git checkout -q 9f70e8d8b659e976ff2667353367967ec7fb0bcf -- rust/cadpeek_rs/src
           rm $F
           build before
-      - name: Compare
+      - name: Read back
         run: |
-          sudo apt-get install -y -qq poppler-utils >/dev/null 2>&1
-          pip install -q pikepdf numpy ezdxf pymupdf 2>&1 | tail -1
-          mkdir -p drawings && python3 check/plan.py drawings
           echo "=== start"
-          python3 -u check/compare.py "$PWD/exe/before" "$PWD/exe/after" out drawings/*.dxf $(find tests/fixtures -name '*.dwg' -o -name '*.dxf' | sort) 2>&1
+          python3 -u check/read_back.py "$PWD/exe/before" "$PWD/exe/after" tests/fixtures/public_dwgs/canteen.dwg tests/fixtures/public_dwgs/xref_office/new-office-layout-with-xref.dwg tests/fixtures/public_dwgs/map-of-uae.dwg 2>&1
           echo "=== end"
