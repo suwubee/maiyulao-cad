@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::pdf_curves::PdfCurveMode;
 use crate::pdf_images::PdfImageMode;
-use crate::pdf_ingest::{load_single_pdf_page_for_export_with_mode, PdfScaleMode};
+use crate::pdf_ingest::{load_single_pdf_page_for_export_with_mode, PdfMaterialization, PdfScaleMode};
 use crate::writeback::{publish_document_checked, PublishMode};
 
 /// Hybrid scanned-underlay heuristic: refuse silent DXF creation when more than half the sheet
@@ -33,7 +33,7 @@ fn parse_scale_mode(opts: Option<&Map<String, Value>>) -> Result<PdfScaleMode, S
         };
     }
     if let Some(n) = raw.as_f64() {
-        if n.is_finite() && n > 0.0 && n <= 1_000_000.0 {
+        if crate::pdf_ingest::valid_import_scale(n) {
             return Ok(PdfScaleMode::Fixed(n));
         }
     }
@@ -118,32 +118,12 @@ fn vlm_handoff_error(code: &str, message: &str, detail: Value) -> String {
     .to_string()
 }
 
-pub(super) fn import_pdf_in_process(
-    pdf_path: &Path,
-    out_path: &Path,
-    opts: Option<&Map<String, Value>>,
-) -> Result<Value, String> {
-    let out_str = out_path.to_string_lossy();
-    let (target, format) = crate::drawing::new_target(&out_str)?;
-    let page = parse_page_1based(opts)?;
-    let scale_mode = parse_scale_mode(opts)?;
-    let curve_mode = parse_curve_mode(opts)?;
-    let recover = parse_recover_mode(opts)?;
-    let image_mode = parse_image_mode(opts)?;
-    let allow_partial = parse_allow_partial_hybrid(opts);
-
-    let mut outcome = load_single_pdf_page_for_export_with_mode(
-        pdf_path,
-        page,
-        scale_mode,
-        curve_mode,
-        image_mode == PdfImageMode::Sidecar,
-    )
-    .map_err(|e| e.to_string())?;
-    let is_hybrid_stamp_only =
-        outcome.has_raster_underlay && outcome.vector_entities < HYBRID_STAMP_MAX_VECTORS;
-    let handoff = outcome.is_raster_only || is_hybrid_stamp_only;
-    let detail = json!({
+fn build_handoff_detail(
+    outcome: &crate::pdf_ingest::PdfExportOutcome,
+    handoff: bool,
+    raster_ai_handoff: Option<Value>,
+) -> Value {
+    json!({
         "handoff_to_vlm": handoff,
         "page": outcome.page_1based,
         "page_count": outcome.page_count,
@@ -160,7 +140,65 @@ pub(super) fn import_pdf_in_process(
         "scale_source": outcome.scale_source,
         "is_nts": outcome.is_nts,
         "truncated_entities": outcome.truncated_entities,
+        "ai_handoff": raster_ai_handoff,
+    })
+}
+
+fn import_flag(opts: Option<&Map<String, Value>>, key: &str) -> Result<bool, crate::error_classify::CadError> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(enabled)) => Ok(*enabled),
+        _ => Err(crate::error_classify::CadError::invalid_args(format!("{key} must be a boolean"))),
+    }
+}
+
+fn materialization_options(
+    opts: Option<&Map<String, Value>>,
+    image_mode: PdfImageMode,
+    recover_placements: bool,
+) -> Result<PdfMaterialization, crate::CadError> {
+    let use_source_identity = import_flag(opts, "useSourceIdentity")?;
+    Ok(PdfMaterialization {
+        capture_images: image_mode == PdfImageMode::Sidecar,
+        separate_dimensions: import_flag(opts, "separateDimensions")?,
+        preserve_coincident_lines: import_flag(opts, "preserveCoincidentLines")?,
+        use_source_identity,
+        recover_placements,
+    })
+}
+
+pub(super) fn import_pdf_in_process(
+    pdf_path: &Path,
+    out_path: &Path,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let out_str = out_path.to_string_lossy();
+    let (target, format) = crate::drawing::new_target(&out_str)?;
+    let page = parse_page_1based(opts)?;
+    let scale_mode = parse_scale_mode(opts)?;
+    let curve_mode = parse_curve_mode(opts)?;
+    let recover = parse_recover_mode(opts)?;
+    let image_mode = parse_image_mode(opts)?;
+    let allow_partial = parse_allow_partial_hybrid(opts);
+
+    let materialization = materialization_options(opts, image_mode, recover)?;
+    let use_source_identity = materialization.use_source_identity;
+    let preserve_coincident_lines = materialization.preserve_coincident_lines;
+    let mut outcome = load_single_pdf_page_for_export_with_mode(
+        pdf_path, page, scale_mode, curve_mode, materialization,
+    )
+    .map_err(|e| e.to_string())?;
+    let is_hybrid_stamp_only =
+        outcome.has_raster_underlay && outcome.vector_entities < HYBRID_STAMP_MAX_VECTORS;
+    let handoff = outcome.is_raster_only || is_hybrid_stamp_only;
+    let raster_ai_handoff = handoff.then(|| {
+        super::pdf_ai_handoff::build_raster_only_ai_handoff(
+            outcome.is_raster_only,
+            outcome.raster_images,
+            outcome.raster_coverage_ratio,
+        )
     });
+    let detail = build_handoff_detail(&outcome, handoff, raster_ai_handoff);
     if outcome.is_raster_only && !allow_partial {
         return Err(vlm_handoff_error(
             "RASTER_ONLY_HANDOFF_TO_VLM",
@@ -176,8 +214,14 @@ pub(super) fn import_pdf_in_process(
         ));
     }
 
+    let decoded_count = outcome.vector_entities + outcome.text_entities;
+    let mut recovery = crate::drawing::lineage::pdf::Recovery::default();
     let recover_report = if recover {
-        Some(crate::cad_recover::merge_collinear_dashed_lines(&mut outcome.doc))
+        Some(crate::cad_recover::run_full_pdf_recovery_for_export(
+            &mut outcome,
+            matches!(scale_mode, PdfScaleMode::Auto),
+            &mut recovery,
+        ))
     } else {
         None
     };
@@ -209,17 +253,34 @@ pub(super) fn import_pdf_in_process(
         .skipped_raster_images
         .saturating_add(image_report.skipped_images);
 
+    crate::drawing::lineage::initialize(&mut outcome.doc)?;
+    recovery.persist(&mut outcome.doc)?;
     let doc = outcome.doc;
-    let is_dwg = format == "dwg";
     publish_document_checked(
         target,
-        is_dwg,
+        format == "dwg",
         PublishMode::CreateNew,
         None,
         &doc,
         |read| crate::drawing::validation::verify(&doc, read),
     )?;
 
+    let ai_handoff = super::pdf_ai_handoff::build_pdf_ai_handoff(
+        &super::pdf_ai_handoff::PdfHandoffCtx {
+            out_path: &out_str,
+            scale_source: &outcome.scale_source,
+            is_raster_only: outcome.is_raster_only,
+            has_raster_underlay: outcome.has_raster_underlay,
+            raster_images: outcome.raster_images,
+            raster_coverage_ratio: outcome.raster_coverage_ratio,
+            image_sidecar_dir: image_report.sidecar_dir.as_deref(),
+            recover_report: recover_report.as_ref(),
+            stroked_text_rois: &stroked_text_rois,
+        },
+    );
+    if use_source_identity && crate::cad_trace::is_enabled() {
+        crate::drawing::lineage::trace_import(&doc, page);
+    }
     Ok(json!({
         "ok": true,
         "out_path": out_str,
@@ -244,7 +305,13 @@ pub(super) fn import_pdf_in_process(
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
         "stroked_text_rois": stroked_text_rois,
+        "dimension_nonplot_layer": outcome.dimension_layer,
+        "preserve_coincident_lines": preserve_coincident_lines,
+        "use_source_identity": use_source_identity,
+        "source_entities": outcome.source_entities,
+        "unattributed_entities": decoded_count.saturating_sub(outcome.source_entities),
         "recover_report": recover_report,
+        "ai_handoff": ai_handoff,
         "mode": if recover { "recover" } else { "visual" },
         "handoff_to_vlm": handoff,
         "truncated_entities": outcome.truncated_entities,
@@ -308,6 +375,7 @@ pub(super) fn save_doc_as_in_process(
         crate::writeback::inventory::source(src_path, doc).map_err(String::from)?;
     }
     let mut doc: CadDocument = (*cached.doc).clone();
+    crate::drawing::lineage::append(&mut doc, Some(opened.version), Vec::new())?;
     if is_pdf {
         doc.version = DxfVersion::AC1027;
     }

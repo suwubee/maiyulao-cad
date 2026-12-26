@@ -60,6 +60,13 @@ pub(super) struct Change {
     before: std::sync::Arc<EntityType>,
 }
 
+/// Actual native handles produced by the edit, independent of receipt formatting.
+pub(super) enum Outcome {
+    InPlace(Handle),
+    Copied { source: Handle, new: Handle },
+    Deleted(Handle),
+}
+
 impl Operation {
     fn detach(&self) -> bool {
         use super::erase::Policy::Detach;
@@ -68,6 +75,10 @@ impl Operation {
             Self::Delete { on_association: Detach, .. }
                 | Self::Move { on_association: Detach, .. }
         )
+    }
+
+    fn takes_leaders(&self) -> bool {
+        matches!(self, Self::Delete { .. } | Self::Move { .. } | Self::Copy { .. })
     }
 
     fn target(&self) -> (&str, &str, Option<&str>) {
@@ -197,6 +208,11 @@ pub(super) fn validate_transform(doc: &CadDocument, e: &EntityType) -> Result<()
     if level_line(e) {
         return validate_owner(doc, e, true);
     }
+    if super::leaders::is_leader(e) {
+        super::leaders::scale_blocker(e).map_or(Ok(()), Err)?;
+        validate_owner(doc, e, true)?;
+        return super::leaders::move_blocker(doc, e).map_or(Ok(()), Err);
+    }
     let ins = cad_kernel::as_insert(e);
     validate_action(
         doc,
@@ -224,13 +240,15 @@ pub(super) fn validate_appearance(doc: &CadDocument, e: &EntityType) -> Result<(
         | EntityType::Ellipse(_)
         | EntityType::Spline(_)
         | EntityType::Text(_)
-        | EntityType::MText(_) => Ok(()),
+        | EntityType::MText(_)
+        | EntityType::Leader(_) => Ok(()),
+        EntityType::MultiLeader(_) => super::leaders::scale_blocker(e).map_or(Ok(()), Err),
         _ if cad_kernel::is_insert(e) => Ok(()),
         _ => Err(format!("unsupported entity {} for set", e.as_entity().entity_type())),
     }
 }
 
-fn unlocked_on_layout(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+pub(super) fn unlocked_on_layout(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
     let c = e.common();
     if super::layout_space::of(doc, e).is_none() {
         return Err("expected a top-level entity of Model or a sheet".into());
@@ -584,6 +602,20 @@ impl Change {
             if !super::associative::allows_boundary_reactor_locally(doc, handle, link.hatch) {
                 return Err("protected DIMASSOC or HATCH component".into());
             }
+        } else if super::leaders::is_leader(&before) && action.takes_leaders() {
+            if block.is_some() || etype != before.as_entity().entity_type() {
+                return Err("unsupported XY entity or incorrect etype".into());
+            }
+            super::leaders::scale_blocker(&before).map_or(Ok(()), Err)?;
+            validate_owner(doc, &before, in_place)?;
+            let blocker = if matches!(action, Operation::Delete { .. }) {
+                super::leaders::delete_blocker(doc, &before)
+            } else {
+                super::leaders::move_blocker(doc, &before)
+            };
+            if let Some(reason) = blocker {
+                return Err(reason);
+            }
         } else if ((translation || matches!(action, Operation::Delete { .. }))
             && block.is_none()
             && direct)
@@ -604,14 +636,14 @@ impl Change {
             before,
         })
     }
-    pub(super) fn apply(&self, doc: &mut CadDocument) -> Result<Value, String> {
+    pub(super) fn apply(&self, doc: &mut CadDocument) -> Result<(Value, Outcome), String> {
         use Operation::*;
         let (_, etype, _) = self.action.target();
         let hex = format!("{:X}", self.handle.value());
         let Some(matrix) = self.action.matrix()? else {
             doc.remove_entity(self.handle)
                 .ok_or("missing delete target")?;
-            return Ok(json!({"op":"delete","handle_hex":hex,"etype":etype}));
+            return Ok((json!({"op":"delete","handle_hex":hex,"etype":etype}), Outcome::Deleted(self.handle)));
         };
         let old = doc.get_entity(self.handle).ok_or("missing source")?;
         let mut next = old.clone();
@@ -629,6 +661,10 @@ impl Change {
                 _ => None,
             };
             super::associative::apply_hatch_transform(old, &mut next, translation, &matrix);
+        } else if let (true, Move { delta, .. } | Copy { delta, .. }) =
+            (super::leaders::is_leader(old), &self.action)
+        {
+            next = super::leaders::translated(old, *delta).ok_or("unrepresentable displacement")?;
         } else {
             next.apply_transform(&matrix);
         }
@@ -707,10 +743,11 @@ impl Change {
             next.common_mut().handle = Handle::NULL;
             let h = doc.add_entity(next).map_err(|e| e.to_string())?;
             result["new_handle_hex"] = json!(format!("{:X}", h.value()));
+            Ok((result, Outcome::Copied { source: self.handle, new: h }))
         } else {
             *doc.get_entity_mut(self.handle).ok_or("lost target")? = next;
+            Ok((result, Outcome::InPlace(self.handle)))
         }
-        Ok(result)
     }
     pub(super) fn verify(&self, read: &CadDocument) -> Result<(), String> {
         if let Operation::Scale { factor, .. } = self.action {

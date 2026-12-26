@@ -4,6 +4,44 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+## [13.0.0] - 2026-12-26
+
+### 升级前请检查调用方式
+
+旧版 `schema`、`cad.schema()` 和 `mcp --profile` 已移除。启动命令改为 `maiyulao-cad mcp`，由 `cad_eval` 调用内置的 `cad` 接口。运行 `maiyulao-cad eval --dts` 查看类型与参数。请先迁移旧脚本再升级。
+
+- 画图、查询和回放可以关联来源记录、嵌套实例以及部分拆分、合并和保存操作。交付前仍需复开检查关联和未授权改动。
+- PNG 和 PDF 共用更多图像放置与几何计算。矢量 PDF 支持曲线、重复图形和可搜索 SHX 文字。带有可信来源与放置记录的 PDF 可按可见成员重建组块。缺少层级记录时，推断组块不代表原图结构。
+- 在 `cad.measure` 和文档的 `measure` 中传入 `{rooms:true}` 可取得房间候选、虚拟边、来源及降级原因。使用前应核对比例、边界和明细表。
+- 增加 Web 本地助手服务和阵列输入修正。改进镜像对象、线型和文字的转换。改图评测分别检查图纸产物和回答，并统计重复成功率。
+- 已知限制包括倾斜图块的编辑范围、文字边界与实际字形偏差、部分 DXF 写回的非目标记录差异。后续验收见[交付计划](https://github.com/daugf2527/maiyulao-cad/blob/main/docs/roadmap.md)。
+
+- **Breaking — Retire JSON Schema & Legacy MCP Profiles**: Removed `cad-plugin-api::command_spec` (2,701 lines), `cli_schema.rs`, the `maiyulao-cad schema` CLI subcommand, `cad.schema()`, the hidden `mcp --profile` flag (`core`/`full`/`aec`/`mcad`/`extended`), all legacy JSON MCP tool handlers, and legacy MCP resource templates. `maiyulao-cad mcp` now exposes only `cad_eval` and workflow prompts; `cad-plugin-api` keeps `reason_codes`, `rule_pack`, `analyzer`, `elicitation`, and `enabler`. `agent_task_eval.py` retires `--arm mcp_core` for live runs (use `compiler` or `code_js`).
+
+- **Edit Leaders (`#620`)**: `annotate --edit` and `cad.edit` accept `delete`, `move`, `copy` and `set` for LEADER and MULTILEADER in Model and on a sheet. A move takes every stored point along, and the saved file is checked for that. `set` changes the layer, color, linetype and lineweight, and `value` the text of a MULTILEADER. Deleting a LEADER also takes its link off its text. A LEADER with a linked text cannot move or be copied. Annotative MULTILEADERs, new geometry or text for those with block content, and text that would no longer meet its leader lines are refused. That includes text with a centered corner, as `add` stored it in 12.5.0 and before.
+- **Text of a new MULTILEADER beside its leader lines (`#672`)**: `add` stored a centered text corner, so AutoCAD drew the leader line through the text. It now stores the left corner, or the right corner with the text to the left of `at`, when every tip is clearly to the right of `at`. The picture and the bounds of a MULTILEADER now follow its stored corner, and in a block its text turns with the block, as MTEXT does. `audit` no longer uses the text of a MULTILEADER as the label of another leader.
+- **Join LINEs into One LINE (`#610`)**: `join` in `annotate --edit` and `cad.edit` accepts `"result": "line"`. LINEs that lie end to end on one straight line become the first LINE, which keeps its handle, and the others are removed. Without `result` a join still gives an LWPOLYLINE.
+- **Typed Carets in MTEXT (`#696`)**: `^J`, `^I` and `^M` stored in the text of an MTEXT were read as a line break, a tab and nothing. They are plain text now in `query`, `inspect` and the picture, as in AutoCAD. A line break or tab that a DXF file writes as `^J` or `^I` still counts.
+- **Space before a Formatting Code in SVG (`#699`)**: An SVG viewer dropped the space of an MTEXT before or after a formatting code and stretched the word beside it. The space stays now.
+
+## [12.5.0] - 2026-12-26
+
+本版整合关联编辑与 DWG/DXF 写回校验，支持移动共用边界、更新关联尺寸、拉伸矩形单边和编辑布局对象。复杂边界仍可能无法安全重接，交付前请在目标 CAD 中复开并核对填充和尺寸。
+
+### Associative editing and writeback
+
+- **Shared boundaries and dimensions (#640)**. Moving supported boundary segments can update adjacent hatch loops and attached dimensions together. Edits check source snapshots, dependent geometry and the reopened drawing before publishing the result. Some finite supports and mixed curves still prevent safe reconnection. Check hatches and dimensions after regeneration in the target CAD application.
+- **Stretch one rectangle edge (#538)**. The new `stretch_rect_edge` operation moves two vertices of a closed, axis-aligned, straight-sided four-vertex LWPOLYLINE and keeps the opposite side fixed. The opening relocation example shows how to include related objects in one transaction.
+- **DWG and DXF fidelity (#598, #601, #640, #641)**. Check text encoding and dictionary entries on writeback, resolve text styles for default table styles and account for defaults the destination format cannot store. Built-in hatch patterns follow the drawing’s `$MEASUREMENT` setting independently of insertion units.
+
+### Export, Web UI and project audits
+
+- **Export and decompilation (#617, #618, #630, #639)**. PDF page coordinates use three decimal places. Decompiled code preserves gradient colors, lineweights and layer plot settings, and converts MTEXT formatting to plain text.
+- **Local Web UI (#625, #626, #642)**. Keep drawings loading with many tabs open and prevent unknown command names from launching unrelated commands. The CLI smoke test checks hatch spacing with the sample’s imperial pattern library.
+- **Project audits (#563)**. Project audit failures use typed errors. A per-file CI check prevents growth in string-based errors.
+
+### Layouts, drawing operations and measurement
+
 - **Decompiled Hatch Patterns (`#545`)**: `decompile()` writes the lines of a custom hatch pattern without the scale and angle, which it writes separately. Running the code applied both twice.
 - **Edit Objects on a Sheet (`#494`)**: `annotate --edit` changes, moves, copies, trims and deletes objects on a layout sheet, not only in Model. `add` takes `layout` with the name of an existing sheet; Model stays the default. One operation cannot use objects of two layouts, and viewports stay protected. `expected_changes`, assertions and `impact` cover the sheets (`scope` is then `layout_entities` / `top_level_layouts`). `query --dependencies` accepts objects on a sheet.
 - **Layer and Color of Linked Objects and Dimensions (`#486`)**: `set` with only `layer`, `color`, `linetype` or `lineweight` in `annotate --edit` and `cad_eval` now accepts objects linked by a constraint, an associative hatch, a group or an attached dimension, every kind of DIMENSION, and every block reference. It was refused as if the object moved. The graphics of a dimension change layer with it (refused when two dimensions share them), and a hatch keeps its new color when its outline moves in the same edit. A `set` that also changes geometry or text keeps all checks.

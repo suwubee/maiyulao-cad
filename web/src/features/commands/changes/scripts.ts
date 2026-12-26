@@ -8,6 +8,7 @@ import { dimension, radial, angular, straight } from '../objects/dimension.ts'
 import { ellipse } from '../objects/ellipse.ts'
 import { hatch } from '../objects/hatch.ts'
 import { leader } from '../objects/leader.ts'
+import { mtext } from '../objects/mtext.ts'
 import { askNumber, askOption, askPick, askPoint, askSize, isAny, isPositive, offering, optionOf, wrongKind, type Asking } from './ask.ts'
 import { corner } from './corner.ts'
 import { breakUp, extend, trim } from './cutting.ts'
@@ -117,14 +118,15 @@ function* array(context: Context, settings: Settings): Asking<Ending | null> {
   }
   if (cols === 1) return grid(0, dy)
   const gap = yield* askGap({ prompt: 'columnGap', ...offering(roomy(width)), shows: grid(roomy(width), dy).edit })
-  return typeof gap === 'number' ? grid(gap, dy) : grid(gap[0] || roomy(width), gap[1] || dy)
+  // The row spacing is already answered.
+  return grid(typeof gap === 'number' ? gap : gap[0] || roomy(width), dy)
 }
 /** As in AutoCAD, two points can show the size of one cell, which is both distances at once. */
 function* askGap(question: Question): Asking<number | Vec> {
   const answer = yield { number: (value) => value !== 0, ...question, click: 'point' }
   if (answer.kind === 'number') return answer.value
   if (answer.kind !== 'point') throw wrongKind(answer)
-  return minus(yield* askPoint({ prompt: 'otherCorner', from: answer.at, shows: question.shows }), answer.at)
+  return minus(yield* askPoint({ prompt: 'otherCorner', from: answer.at, box: true, shows: question.shows }), answer.at)
 }
 
 function* offsetScript(_: Context, settings: Settings): Asking<Ending | null> {
@@ -221,6 +223,7 @@ export const SCRIPTS: Record<ScriptTool, Script> = {
   ellipse,
   hatch,
   leader,
+  mtext,
   dimension,
   dimLinear: (context) => straight('linear', context),
   dimAligned: (context) => straight('aligned', context),

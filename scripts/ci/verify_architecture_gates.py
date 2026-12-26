@@ -19,7 +19,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
 
   --phase p1 (adds on top of p0):
-    6. `cli_schema.rs <= 80` lines & uses `cad_plugin_api::command_spec`.
+    6. Core crate boundaries enforced across workspace crates.
     7. Production `impl CustomObjectEnabler >= 4` and `impl DomainAnalyzer >= 3`.
     8. `Instant::now()` wall-clock cutoffs == 0 in kernel geometry/layout modules.
 
@@ -36,6 +36,8 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        - `[P2-NO-NAN-UNSAFE-SORT]` (#276)
        - `[P2-NO-NEW-TOO-MANY-ARGS]` (#266)
        - `[P2-MAX-NEW-FN-LINES]` (#266)
+       - `[P2-STRING-ERROR-BUDGET-RATCHET]` (#263)
+       - `[P2-ERROR-CLASSIFY-GUESS-RATCHET]` (#263)
        - `[P2-NO-NEW-SCORE-MAGIC]` (#278)
        - `[P2-PUBLIC-REPO-HYGIENE]` (MIT public hygiene)
 """
@@ -445,11 +447,6 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
 
 def check_p1() -> list[str]:
     errors: list[str] = []
-    cs = SRC_ROOT / "cli_schema.rs"
-    if cs.exists():
-        n = len(cs.read_text(encoding="utf-8").splitlines())
-        if n > 80:
-            errors.append(f"[P1-SCHEMA] cli_schema.rs has {n} lines > 80 (must delegate to command_spec)")
     enablers = 0
     analyzers = 0
     for p in sorted((REPO / "rust").rglob("*.rs")):
@@ -605,12 +602,23 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
             if ".world_polygon_for_insert(" in prod_text:
                 errors.append(f"[P2-PARITY-XCLIP] {rel} must not reuse cell (0, 0) for an array")
 
-    # XCLIP follows each cell's geometry transform. Block and paper annotations
-    # have separate root traversals and a shared nested traversal.
+    # Both inspect roots enter the same hook. Verify its wiring and the per-cell transform.
+    bridge = SRC_ROOT / "inspect_engine/walk_bridge.rs"
+    code = "".join(line for _, line in strip_tests_and_comments(bridge.read_text(encoding="utf-8")))
+    compact = "".join(code.split())
+    for kind in ("ActiveLayout", "PaperSummary"):
+        if f"InspectWalkHooks::new(ctx,InspectWalkRootKind::{kind}," not in compact:
+            errors.append(f"[P2-PARITY-XCLIP] {kind} must use the shared inspect hooks")
+    hook = compact.partition("fnresolve_xclip(")[2].partition("fnresolve_viewport(")[0]
+    if "ifis_root_identity{Some(super::place_root_xclip(clip,query.cell))}" not in hook:
+        errors.append("[P2-PARITY-XCLIP] both inspect roots must place the current cell")
+    if "super::place_nested_xclip(clip,next_mat)" not in hook:
+        errors.append("[P2-PARITY-XCLIP] nested inspect clips require the composed transform")
+
     for path, transforms in {
         SCENE_IR_SRC_ROOT / "scene_ir.rs": ("child_world.apply_xy",),
         SRC_ROOT / "rich_ir/normalize.rs": ("sub_mat.apply",),
-        SRC_ROOT / "inspect_engine.rs": ("affine_apply(next_mat", "cell.mat4.apply_xy", "cell.mat4.apply_xy"),
+        SRC_ROOT / "inspect_engine.rs": ("affine_apply(next_mat", "cell.mat4.apply_xy"),
     }.items():
         source = path.read_text(encoding="utf-8")
         rel = path.relative_to(REPO).as_posix()
@@ -1141,7 +1149,6 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     mcp_allowed_l5 = {
         "rust/cadpeek_rs/src/lib.rs",
         "rust/cadpeek_rs/src/mcp_stdio.rs",
-        "rust/cadpeek_rs/src/cli_schema.rs",
         "rust/cadpeek_rs/src/runtime_report.rs",
         "rust/cadpeek_rs/src/command_dispatch.rs",
         "rust/cadpeek_rs/src/pyo3_bindings.rs",
@@ -1233,6 +1240,15 @@ PLATFORM_PATH_ENV_READS: dict[str, re.Pattern[str]] = {
 ENV_PASSTHROUGH_RE = re.compile(r"\bpub\s+fn\s+(?:var|var_os|var_result|parse_usize|parse_u64)\s*\(")
 CAD_REVIEW_ENV_RE = re.compile(r"\bCAD_REVIEW_[A-Z0-9_]+\b")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
+RESULT_TYPE_RE = re.compile(r"\bResult\s*(?:::\s*)?<")
+# The error argument of a result type, also as a default: `type Result<T, E = String>`.
+STRING_ERROR_RE = re.compile(r"(?:\w+\s*=\s*)?(?:(?:::)?(?:std|alloc)::string::)?String")
+# A numeric range check such as `(0.0..=1.0).contains(&x)` matches no text.
+TEXT_MATCH_RE = re.compile(
+    r"(\([^()]*\.\.[^()]*\)\s*\.contains\s*\()"
+    r"|\.(?:starts_with|ends_with|contains|strip_prefix|strip_suffix|split_once|rsplit_once"
+    r"|find|matches|eq_ignore_ascii_case)\s*\("
+)
 SILENT_IO_SWALLOW_RE = re.compile(
     r"\blet\s+_\s*=\s*[^;]{0,160}(?:"
     r"\bfs::(?:write|create_dir|create_dir_all|rename|copy|set_permissions)\s*\("
@@ -1272,7 +1288,7 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/measure_search.rs": 3,
     "rust/cadpeek_rs/src/pdf_export.rs": 4,
     "rust/cadpeek_rs/src/pyo3_bindings.rs": 12,
-    "rust/cadpeek_rs/src/render.rs": 5,
+    "rust/cadpeek_rs/src/render.rs": 4,
     "rust/cadpeek_rs/src/rich_ir/normalize.rs": 2,
     "rust/cadpeek_rs/src/svg_labels.rs": 1,
     "rust/cadpeek_rs/src/symbol_match.rs": 2,
@@ -1282,7 +1298,6 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/crates/cad-enablers/src/dynamic_blocks.rs": 1,
     "rust/crates/cad-kernel/src/canonical_scene.rs": 1,
     "rust/crates/cad-kernel/src/expander.rs": 4,
-    "rust/crates/cad-plugin-api/src/command_spec.rs": 3,
     "rust/crates/cad-scene-ir/src/fidelity_ext.rs": 1,
     "rust/crates/cad-scene-ir/src/geometry_core.rs": 6,
     "rust/crates/cad-scene-ir/src/scale_consensus.rs": 1,
@@ -1296,6 +1311,137 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/crates/cad-scene-ir/src/scene_ir/query_engine.rs": 2,
     "rust/crates/cad-scene-ir/src/scene_ir/stitch.rs": 3,
 }
+
+# Tracking issue #263 (125 files / 790 hits; every migrated function lowers its file, never raise a number)
+LEGACY_STRING_ERROR_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 33,
+    "rust/cadpeek_rs/src/batch_frames/csv_export.rs": 4,
+    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 18,
+    "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 1,
+    "rust/cadpeek_rs/src/compiler_host/construction_ir.rs": 58,
+    "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 16,
+    "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 3,
+    "rust/cadpeek_rs/src/compiler_host/geometry_audit.rs": 1,
+    "rust/cadpeek_rs/src/compiler_host/mod.rs": 25,
+    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 7,
+    "rust/cadpeek_rs/src/compiler_host/render_call.rs": 2,
+    "rust/cadpeek_rs/src/compiler_host/sketch_solver.rs": 31,
+    "rust/cadpeek_rs/src/domains/aec.rs": 9,
+    "rust/cadpeek_rs/src/domains/aec_rooms.rs": 7,
+    "rust/cadpeek_rs/src/domains/arrow_attr.rs": 2,
+    "rust/cadpeek_rs/src/domains/mcad.rs": 5,
+    "rust/cadpeek_rs/src/domains/mod.rs": 8,
+    "rust/cadpeek_rs/src/drawing/associative.rs": 5,
+    "rust/cadpeek_rs/src/drawing/attributes.rs": 5,
+    "rust/cadpeek_rs/src/drawing/batch.rs": 18,
+    "rust/cadpeek_rs/src/drawing/curves.rs": 8,
+    "rust/cadpeek_rs/src/drawing/dependencies.rs": 2,
+    "rust/cadpeek_rs/src/drawing/derive.rs": 10,
+    "rust/cadpeek_rs/src/drawing/derive/construction.rs": 5,
+    "rust/cadpeek_rs/src/drawing/derive/cut.rs": 7,
+    "rust/cadpeek_rs/src/drawing/derive/endpoint.rs": 3,
+    "rust/cadpeek_rs/src/drawing/dim_links.rs": 5,
+    "rust/cadpeek_rs/src/drawing/dim_links/chain.rs": 5,
+    "rust/cadpeek_rs/src/drawing/dim_links/display.rs": 7,
+    "rust/cadpeek_rs/src/drawing/dim_links/display/solid.rs": 3,
+    "rust/cadpeek_rs/src/drawing/dimensions.rs": 11,
+    "rust/cadpeek_rs/src/drawing/document.rs": 2,
+    "rust/cadpeek_rs/src/drawing/draw_order.rs": 8,
+    "rust/cadpeek_rs/src/drawing/entities.rs": 8,
+    "rust/cadpeek_rs/src/drawing/erase.rs": 1,
+    "rust/cadpeek_rs/src/drawing/evidence.rs": 3,
+    "rust/cadpeek_rs/src/drawing/expected.rs": 2,
+    "rust/cadpeek_rs/src/drawing/geometry.rs": 6,
+    "rust/cadpeek_rs/src/drawing/geometry/offset.rs": 1,
+    "rust/cadpeek_rs/src/drawing/geometry/spline.rs": 3,
+    "rust/cadpeek_rs/src/drawing/layout_space.rs": 4,
+    "rust/cadpeek_rs/src/drawing/layouts.rs": 1,
+    "rust/cadpeek_rs/src/drawing/mod.rs": 5,
+    "rust/cadpeek_rs/src/drawing/parameters.rs": 7,
+    "rust/cadpeek_rs/src/drawing/path.rs": 5,
+    "rust/cadpeek_rs/src/drawing/properties.rs": 7,
+    "rust/cadpeek_rs/src/drawing/relink.rs": 8,
+    "rust/cadpeek_rs/src/drawing/relink/adjust.rs": 7,
+    "rust/cadpeek_rs/src/drawing/relink/curves.rs": 3,
+    "rust/cadpeek_rs/src/drawing/relink/endpoints.rs": 5,
+    "rust/cadpeek_rs/src/drawing/relink/frozen.rs": 1,
+    "rust/cadpeek_rs/src/drawing/relink/merge.rs": 4,
+    "rust/cadpeek_rs/src/drawing/relink/plane.rs": 3,
+    "rust/cadpeek_rs/src/drawing/relink/rebind.rs": 3,
+    "rust/cadpeek_rs/src/drawing/relink/repair.rs": 3,
+    "rust/cadpeek_rs/src/drawing/session.rs": 18,
+    "rust/cadpeek_rs/src/drawing/snap.rs": 6,
+    "rust/cadpeek_rs/src/drawing/suggestions.rs": 2,
+    "rust/cadpeek_rs/src/drawing/transaction.rs": 1,
+    "rust/cadpeek_rs/src/drawing/transforms.rs": 15,
+    "rust/cadpeek_rs/src/drawing/validation.rs": 1,
+    "rust/cadpeek_rs/src/drawing/xref_overlay.rs": 2,
+    "rust/cadpeek_rs/src/elicitation_eval.rs": 3,
+    "rust/cadpeek_rs/src/health_annotate.rs": 14,
+    "rust/cadpeek_rs/src/inspect_engine.rs": 13,
+    "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs": 2,
+    "rust/cadpeek_rs/src/lib.rs": 13,
+    "rust/cadpeek_rs/src/mcp_stdio.rs": 7,
+    "rust/cadpeek_rs/src/mcp_stdio/policy.rs": 3,
+    "rust/cadpeek_rs/src/mcp_stdio/prompts.rs": 1,
+    "rust/cadpeek_rs/src/mcp_stdio/runtime.rs": 3,
+    "rust/cadpeek_rs/src/measure_search.rs": 13,
+    "rust/cadpeek_rs/src/native_enablers_bridge.rs": 1,
+    "rust/cadpeek_rs/src/pdf_export.rs": 8,
+    "rust/cadpeek_rs/src/pdf_export/plot.rs": 3,
+    "rust/cadpeek_rs/src/pdf_export/publication.rs": 4,
+    "rust/cadpeek_rs/src/project_audit.rs": 4,
+    "rust/cadpeek_rs/src/pyo3_bindings.rs": 4,
+    "rust/cadpeek_rs/src/render.rs": 15,
+    "rust/cadpeek_rs/src/render_3d_zbuf.rs": 2,
+    "rust/cadpeek_rs/src/rich_ir/explode_bridge.rs": 2,
+    "rust/cadpeek_rs/src/rich_ir/mod.rs": 1,
+    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 3,
+    "rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs": 2,
+    "rust/cadpeek_rs/src/sidecar_accore.rs": 1,
+    "rust/cadpeek_rs/src/svg_labels.rs": 7,
+    "rust/cadpeek_rs/src/symbol_match.rs": 6,
+    "rust/cadpeek_rs/src/symbol_takeoff.rs": 5,
+    "rust/cadpeek_rs/src/tiles.rs": 11,
+    "rust/cadpeek_rs/src/topology.rs": 15,
+    "rust/cadpeek_rs/src/writeback/inventory/raw.rs": 5,
+    "rust/cadpeek_rs/src/writeback/mod.rs": 2,
+    "rust/cadpeek_rs/src/writeback/references.rs": 3,
+    "rust/crates/cad-kernel/src/format_units.rs": 1,
+    "rust/crates/cad-plugin-api/src/elicitation.rs": 1,
+    "rust/crates/cad-plugin-api/src/rule_pack.rs": 10,
+    "rust/crates/cad-render-assets/src/ctb.rs": 3,
+    "rust/crates/cad-runtime/src/cache_version.rs": 1,
+    "rust/crates/cad-runtime/src/error_classify.rs": 10,
+    "rust/crates/cad-runtime/src/memory_budget.rs": 1,
+    "rust/crates/cad-scene-ir/src/cache_version.rs": 2,
+    "rust/crates/cad-scene-ir/src/doc_loader.rs": 10,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 4,
+    "rust/crates/cad-scene-ir/src/scene_ir.rs": 5,
+    "rust/crates/cad-scene-ir/src/scene_ir/arc_overlap.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/array_page.rs": 11,
+    "rust/crates/cad-scene-ir/src/scene_ir/cache.rs": 7,
+    "rust/crates/cad-scene-ir/src/scene_ir/hidden_layers.rs": 4,
+    "rust/crates/cad-scene-ir/src/scene_ir/line_faces.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/mixed_faces.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/mixed_faces_report.rs": 2,
+    "rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs": 5,
+    "rust/crates/cad-scene-ir/src/scene_ir/planar_cycles.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/query_engine.rs": 11,
+    "rust/crates/cad-scene-ir/src/scene_ir/source.rs": 18,
+    "rust/crates/cad-scene-ir/src/scene_ir/spline_nodes.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/types.rs": 4,
+    "rust/crates/cad-shx/src/lib.rs": 5,
+    "rust/crates/cad-standards/src/dws_importer.rs": 2,
+    "rust/crates/cad-vm/src/lib.rs": 3,
+    "rust/crates/cad-vm/src/preflight.rs": 1,
+    "rust/crates/cad-vm/src/prelude.rs": 1,
+}
+
+# Tracking issue #263 (text matches left in the classifier; the goal is <= 10 for third-party text)
+ERROR_CLASSIFY_FILE = "rust/crates/cad-runtime/src/error_classify.rs"
+LEGACY_ERROR_CLASSIFY_GUESSES: dict[str, int] = {ERROR_CLASSIFY_FILE: 85}
 
 # Tracking issue #278 (closed: 0 files / 0 hits across the entire Rust workspace)
 LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {}
@@ -1333,11 +1479,9 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/domains/project_consistency.rs", "check_with_coverage"): 232,
     ("rust/cadpeek_rs/src/domains/room_reconcile.rs", "reconcile_rooms_with_pack"): 476,
     ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_entity"): 220,
-    ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_tarch_entities"): 157,
     ("rust/cadpeek_rs/src/domains/titleblock.rs", "classify_attrib_slot_lexicon"): 238,
     ("rust/cadpeek_rs/src/drawing/derive.rs", "apply"): 382,
     ("rust/cadpeek_rs/src/drawing/dimensions.rs", "dimension"): 182,
-    ("rust/cadpeek_rs/src/drawing/document.rs", "build"): 271,
     ("rust/cadpeek_rs/src/drawing/entities.rs", "add_item"): 373,
     ("rust/cadpeek_rs/src/drawing/suggestions.rs", "match_geometry"): 173,
     ("rust/cadpeek_rs/src/drawing/transaction.rs", "edit_typed"): 185,
@@ -1350,14 +1494,9 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/inspect_engine.rs", "inspect_with_rows_inner"): 227,
     ("rust/cadpeek_rs/src/inspect_engine/diagnostics.rs", "collect_inspect_diagnostics"): 296,
     ("rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs", "analyze_layout_semantics"): 267,
-    ("rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs", "apply_wipeout_and_xref_texts"): 151,
     ("rust/cadpeek_rs/src/inspect_engine/table_extract.rs", "extract_table_entity"): 310,
     ("rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs", "on_entity"): 176,
-    ("rust/cadpeek_rs/src/mcp_stdio.rs", "measure_with_context"): 484,
-    ("rust/cadpeek_rs/src/mcp_stdio.rs", "query_with_context"): 466,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "read_next_mcp_message_ex"): 221,
-    ("rust/cadpeek_rs/src/mcp_stdio.rs", "tool_cad_audit"): 227,
-    ("rust/cadpeek_rs/src/mcp_stdio.rs", "tool_cad_render"): 198,
     ("rust/cadpeek_rs/src/measure_search.rs", "collect_quantities"): 162,
     ("rust/cadpeek_rs/src/measure_search.rs", "search_inspect_output_with_opts"): 341,
     ("rust/cadpeek_rs/src/measure_search.rs", "stats_impl_with_opts"): 429,
@@ -1380,7 +1519,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "prepare_for_block"): 180,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "visit_block"): 161,
     ("rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs", "decode_raster_image_from_bytes"): 157,
-    ("rust/cadpeek_rs/src/rich_ir/text_layout.rs", "layout"): 154,
     ("rust/cadpeek_rs/src/svg_labels.rs", "emit_all"): 237,
     ("rust/cadpeek_rs/src/svg_labels.rs", "export_labels_from_scene_opts"): 249,
     ("rust/cadpeek_rs/src/svg_labels.rs", "export_svg"): 218,
@@ -1413,8 +1551,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-kernel/src/expander.rs", "visit_entity_rec"): 158,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_insert_rec"): 320,
     ("rust/crates/cad-kernel/src/format_units.rs", "detect_declared_unit_vote_from_texts"): 232,
-    ("rust/crates/cad-plugin-api/src/command_spec.rs", "typed_output_properties"): 169,
-    ("rust/crates/cad-plugin-api/src/command_spec.rs", "verify_single_spec_parity"): 178,
     ("rust/crates/cad-plugin-api/src/elicitation.rs", "collect_scene_ambiguities_into"): 985,
     ("rust/crates/cad-runtime/src/block_defs.rs", "collect_block_def_postorder"): 234,
     ("rust/crates/cad-scene-ir/src/doc_loader.rs", "load_cad_doc_typed"): 258,
@@ -1426,7 +1562,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "dimension_bbox_points_2d"): 169,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "exact_insert_bbox_mat4_with_clips"): 216,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "expand_insert_boxes_rec"): 155,
-    ("rust/crates/cad-scene-ir/src/geometry_core.rs", "leaf_entity_bbox_mat4"): 196,
     ("rust/crates/cad-scene-ir/src/hatch_table.rs", "build_var_width_quads"): 160,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "detect_graphic_scale_bar"): 159,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "resolve_m_per_cad_with_scene_evidence"): 224,
@@ -1446,7 +1581,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/scene_ir/planar_cycles.rs", "node_open_segments_local_with_limits"): 355,
     ("rust/crates/cad-scene-ir/src/scene_ir/planar_cycles.rs", "snap_open_segments_with_tol_local"): 256,
     ("rust/crates/cad-scene-ir/src/scene_ir/query_engine.rs", "entity_page"): 183,
-    ("rust/crates/cad-scene-ir/src/scene_ir/source.rs", "run"): 173,
     ("rust/crates/cad-scene-ir/src/scene_ir/spline_nodes/lenses.rs", "partition"): 227,
     ("rust/crates/cad-scene-ir/src/scene_ir/spline_nodes/line_contacts.rs", "line_contacts"): 528,
     ("rust/crates/cad-scene-ir/src/scene_ir/spline_nodes/line_contacts.rs", "prepare"): 177,
@@ -1529,6 +1663,10 @@ def _check_per_file_ratchet(
             if cur == 0 and limit > 0:
                 notices.append(
                     f"[RATCHET-CLEANUP] [{gate_id}] {rel} is now 0 (was {limit}); remove from allowlist ({issue_ref})"
+                )
+            elif cur < limit:
+                notices.append(
+                    f"[RATCHET-CLEANUP] [{gate_id}] {rel} is now {cur} (was {limit}); lower the allowlist ({issue_ref})"
                 )
     return errors
 
@@ -1822,6 +1960,71 @@ def check_max_new_fn_lines(
     return errors
 
 
+def count_string_errors(blob: str) -> int:
+    """Count the `Result<_, String>` types in production code, whatever the success type nests.
+
+    An alias `type R<T> = Result<T, String>` counts once, at its definition.
+    """
+    blob = _RUST_LIT_RE.sub('""', blob)
+    count = 0
+    for m in RESULT_TYPE_RE.finditer(blob):
+        depth, last_arg = 0, m.end()
+        for i in range(m.end(), len(blob)):
+            c = blob[i]
+            if c in "<([":
+                depth += 1
+            elif c == "," and depth == 0:
+                if blob[i + 1 :].lstrip()[:1] == ">":
+                    continue
+                last_arg = i + 1
+            elif c in ">)]" and blob[i - 1 : i + 1] != "->":
+                if depth == 0:
+                    error = blob[last_arg:i].strip(" \t\r\n,")
+                    count += last_arg > m.end() and STRING_ERROR_RE.fullmatch(error) is not None
+                    break
+                depth -= 1
+    return count
+
+
+def check_string_error_budget(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_STRING_ERROR_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        c = count_string_errors(blob) if "Result" in blob else 0
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-STRING-ERROR-BUDGET-RATCHET",
+        "#263",
+        "`Result<_, String>` types (return a typed error such as `CadError`)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_error_classify_guesses(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_ERROR_CLASSIFY_GUESSES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    path = repo_root / ERROR_CLASSIFY_FILE
+    blob = read_prod_blob(path) if path.is_file() else ""
+    count = sum(m.group(1) is None for m in TEXT_MATCH_RE.finditer(blob))
+    return _check_per_file_ratchet(
+        "P2-ERROR-CLASSIFY-GUESS-RATCHET",
+        "#263",
+        "error text matches (build the typed `CadError` at the source instead)",
+        {ERROR_CLASSIFY_FILE: count},
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
 def check_no_new_score_magic(
     repo_root: Path = REPO,
     legacy_allowlist: dict[str, int] = LEGACY_SCORE_MAGIC_FILES,
@@ -1919,6 +2122,8 @@ def check_p2_standards_ratchets(
     errors.extend(check_no_nan_unsafe_sort(repo_root, notices=notices))
     errors.extend(check_no_new_too_many_args(repo_root, notices=notices))
     errors.extend(check_max_new_fn_lines(repo_root, notices=notices))
+    errors.extend(check_string_error_budget(repo_root, notices=notices))
+    errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
     return errors

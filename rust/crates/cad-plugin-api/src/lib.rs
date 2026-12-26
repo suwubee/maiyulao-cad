@@ -1,11 +1,10 @@
 //! `cad-plugin-api` — Compile-time zero-copy dual plugin trait bus, MCP/CLI
-//! bidirectional epistemic elicitation engine, `.maiyulao-context.toml` rule packs,
-//! and single declarative `CommandSpec` generator for `maiyulao-cad`.
+//! bidirectional epistemic elicitation engine, and `.maiyulao-context.toml` rule packs
+//! for `maiyulao-cad`.
 
 #![forbid(unsafe_code)]
 
 pub mod analyzer;
-pub mod command_spec;
 pub mod elicitation;
 pub mod enabler;
 pub mod reason_codes;
@@ -17,11 +16,6 @@ pub use analyzer::{
     GapHistogramBucket, McadAnalysisReport, SceneSummaryView, TieredDetection,
     TitleblockAnalysisReport, ZeroLayerStyleCluster,
 };
-pub use command_spec::{
-    find_command_spec, generate_cli_schema_json, generate_command_cli_schema_json,
-    generate_mcp_tools_list, verify_cli_mcp_flag_parity, ArgSpec, ArgType, CommandSpec,
-    McpProfile, COMMAND_SPECS, SPEC_VERSION,
-};
 pub use elicitation::{
     collect_scene_ambiguities_into, diagnose_scene_ambiguities,
     diagnose_scene_ambiguities_with_pack, infer_unit_posteriors, validate_mcp_flat_schema,
@@ -31,7 +25,7 @@ pub use elicitation::{
 };
 pub use enabler::{
     BatchDecodeRecord, CanonicalPrimitiveDto, CustomEntityRawView, CustomObjectEnabler,
-    EnablerOutput, EnablerRegistry, ENABLER_RICH_RECORD_KEY,
+    EnablerOutput, EnablerRegistry, RichDecodeOutcome, ENABLER_RICH_RECORD_KEY,
 };
 pub use reason_codes::{classify, ReasonCode, ReasonFamily};
 pub use rule_pack::{

@@ -85,9 +85,33 @@ struct EmitCtx {
     skipped_by_type: BTreeMap<String, usize>,
     skipped_count: usize,
     emitted_count: usize,
+    /// Upper-cased linetype name -> its `d.linetype(...)` call, empty when it
+    /// cannot be rebuilt (see `layer_linetype_opt`).
+    linetype_defs: Vec<(String, String)>,
 }
 
 impl EmitCtx {
+    /// `linetype` option for an object that sets its own linetype. ByLayer
+    /// needs none. A linetype that cannot be rebuilt is left out, so the object
+    /// falls back to its layer's linetype, and is counted in loss_report.
+    fn entity_linetype_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
+        let name = c.linetype.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
+            return String::new();
+        }
+        if let Some(fixed) = ["ByBlock", "Continuous"].iter().find(|s| name.eq_ignore_ascii_case(s)) {
+            return format!(", linetype: {}", js_str(fixed));
+        }
+        let key = name.to_ascii_uppercase();
+        match self.linetype_defs.iter().find(|(k, _)| *k == key) {
+            Some((_, def)) if !def.is_empty() => linetype_ref(doc, name),
+            _ => {
+                self.skip("ENTITY_LINETYPE");
+                String::new()
+            }
+        }
+    }
+
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
@@ -265,13 +289,30 @@ pub(super) fn normalize_polyline(
     Some((out_pts, out_b, closed))
 }
 
-fn emit_curve_js(
+/// How a CIRCLE/ARC/LWPOLYLINE stored in its OCS maps to plan view: `Some(false)`
+/// for the usual +Z extrusion, `Some(true)` for a mirrored -Z extrusion (OCS x is
+/// WCS -x), `None` for a tilted plane that `cad.Drawing` cannot rebuild.
+pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
+    // Same 1e-12 tolerance as `Mat4::from_ocs_arbitrary_axis`, so a plane is
+    // tilted here exactly when the render path treats it as tilted.
+    use cad_kernel::transform::is_ocs_normal_standard_z;
+    if is_ocs_normal_standard_z(normal) {
+        Some(false)
+    } else if is_ocs_normal_standard_z(acadrust::types::Vector3::new(-normal.x, -normal.y, -normal.z)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+pub(super) fn emit_curve_js(
     e: &EntityType,
     target: &str,
     layer: &str,
+    linetype_opt: &str,
     code: &mut String,
 ) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + linetype_opt;
     let layer_opt = format!("{{ layer: {}{color_opt} }}", js_str(layer));
     match e {
         EntityType::Line(l) => {
@@ -297,8 +338,10 @@ fn emit_curve_js(
             Ok(true)
         }
         EntityType::Circle(ci) => {
+            let mirrored = ocs_mirrored(ci.normal).ok_or("Circle(tilted_ocs)")?;
+            let ocs_x = if mirrored { -ci.center.x } else { ci.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ci.center.x),
+                quantize_for_fmt(ocs_x),
                 quantize_for_fmt(ci.center.y),
                 quantize_for_fmt(ci.radius),
             ) else {
@@ -317,8 +360,10 @@ fn emit_curve_js(
             Ok(true)
         }
         EntityType::Arc(ar) => {
+            let mirrored = ocs_mirrored(ar.normal).ok_or("Arc(tilted_ocs)")?;
+            let ocs_x = if mirrored { -ar.center.x } else { ar.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ar.center.x),
+                quantize_for_fmt(ocs_x),
                 quantize_for_fmt(ar.center.y),
                 quantize_for_fmt(ar.radius),
             ) else {
@@ -327,9 +372,15 @@ fn emit_curve_js(
             if r <= 0.0 || !ar.start_angle.is_finite() || !ar.end_angle.is_finite() {
                 return Err("Arc(degenerate)");
             }
+            // Mirroring x maps an OCS angle a to 180 - a and reverses the sweep.
+            let (start, end) = if mirrored {
+                ((180.0 - ar.end_angle.to_degrees()).rem_euclid(360.0), (180.0 - ar.start_angle.to_degrees()).rem_euclid(360.0))
+            } else {
+                (ar.start_angle.to_degrees(), ar.end_angle.to_degrees())
+            };
             let (Some(sdeg), Some(edeg)) = (
-                quantize_for_fmt(ar.start_angle.to_degrees()),
-                quantize_for_fmt(ar.end_angle.to_degrees()),
+                quantize_for_fmt(start),
+                quantize_for_fmt(end),
             ) else {
                 return Err("Arc(degenerate)");
             };
@@ -348,12 +399,14 @@ fn emit_curve_js(
             Ok(true)
         }
         EntityType::LwPolyline(lp) => {
+            let mirrored = ocs_mirrored(lp.normal).ok_or("LwPolyline(tilted_ocs)")?;
+            let sign = if mirrored { -1.0 } else { 1.0 };
             let pts: Vec<[f64; 2]> = lp
                 .vertices
                 .iter()
-                .map(|v| [v.location.x, v.location.y])
+                .map(|v| [sign * v.location.x, v.location.y])
                 .collect();
-            let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
+            let bulges: Vec<f64> = lp.vertices.iter().map(|v| sign * v.bulge).collect();
             let Some((npts, nbulges, closed)) = normalize_polyline(&pts, &bulges, lp.is_closed)
             else {
                 return Err("LwPolyline(degenerate)");
@@ -386,38 +439,65 @@ fn emit_curve_js(
     }
 }
 
-fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
-    let mut ent = match e {
-        EntityType::Line(l) => json!({
-            "handle": handle,
-            "type": "line",
-            "layer": layer,
-            "from": [l.start.x, l.start.y],
-            "to": [l.end.x, l.end.y],
-        }),
-        EntityType::Circle(ci) => json!({
-            "handle": handle,
-            "type": "circle",
-            "layer": layer,
-            "center": [ci.center.x, ci.center.y],
-            "radius": ci.radius,
-        }),
-        EntityType::Arc(ar) => json!({
-            "handle": handle,
-            "type": "arc",
-            "layer": layer,
-            "center": [ar.center.x, ar.center.y],
-            "radius": ar.radius,
-            "start_deg": ar.start_angle.to_degrees(),
-            "end_deg": ar.end_angle.to_degrees(),
-        }),
+/// Entity record for LINE, CIRCLE, ARC and LWPOLYLINE in plan view. A curve
+/// whose plane faces -Z is mirrored into world X like `emit_curve_js`; one on
+/// a tilted plane keeps its OCS values and carries its `normal`.
+pub(super) fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
+    let plane = |n: acadrust::types::Vector3| match ocs_mirrored(n) {
+        Some(true) => (-1.0, None),
+        Some(false) => (1.0, None),
+        None => (1.0, Some([n.x, n.y, n.z])),
+    };
+    let (mut ent, normal) = match e {
+        EntityType::Line(l) => (
+            json!({
+                "handle": handle,
+                "type": "line",
+                "layer": layer,
+                "from": [l.start.x, l.start.y],
+                "to": [l.end.x, l.end.y],
+            }),
+            None,
+        ),
+        EntityType::Circle(ci) => {
+            let (sx, normal) = plane(ci.normal);
+            (
+                json!({
+                    "handle": handle,
+                    "type": "circle",
+                    "layer": layer,
+                    "center": [sx * ci.center.x, ci.center.y],
+                    "radius": ci.radius,
+                }),
+                normal,
+            )
+        }
+        EntityType::Arc(ar) => {
+            let (sx, normal) = plane(ar.normal);
+            let (start, end) = (ar.start_angle.to_degrees(), ar.end_angle.to_degrees());
+            // Mirroring x maps an angle a to 180 - a and reverses the sweep.
+            let (start, end) = if sx < 0.0 { ((180.0 - end).rem_euclid(360.0), (180.0 - start).rem_euclid(360.0)) } else { (start, end) };
+            (
+                json!({
+                    "handle": handle,
+                    "type": "arc",
+                    "layer": layer,
+                    "center": [sx * ar.center.x, ar.center.y],
+                    "radius": ar.radius,
+                    "start_deg": start,
+                    "end_deg": end,
+                }),
+                normal,
+            )
+        }
         EntityType::LwPolyline(lp) => {
+            let (sx, normal) = plane(lp.normal);
             let pts: Vec<[f64; 2]> = lp
                 .vertices
                 .iter()
-                .map(|v| [v.location.x, v.location.y])
+                .map(|v| [sx * v.location.x, v.location.y])
                 .collect();
-            let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
+            let bulges: Vec<f64> = lp.vertices.iter().map(|v| sx * v.bulge).collect();
             let mut ent = json!({
                 "handle": handle,
                 "type": "polyline",
@@ -428,16 +508,40 @@ fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
             if bulges.iter().any(|b| b.abs() > 1e-12) {
                 ent["bulges"] = json!(bulges);
             }
-            ent
+            (ent, normal)
         }
         _ => return None,
     };
+    if let Some(n) = normal {
+        ent["normal"] = json!(n);
+    }
     apply_json_color(&mut ent, explicit_entity_aci(e.common()));
     Some(ent)
 }
 
-fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
+/// `justify` option for `d.text(...)`. The anchor written for the text is its
+/// alignment point (see `text_anchor_ocs`), so without this the text is replayed
+/// left-aligned at that point and moves. Left/baseline, left/bottom (anchored at
+/// its insertion point), Fit and Aligned need no option.
+pub(super) fn text_justify_opt(t: &acadrust::entities::Text) -> &'static str {
+    use acadrust::entities::{TextHorizontalAlignment as H, TextVerticalAlignment as V};
+    match (t.horizontal_alignment, t.vertical_alignment) {
+        (H::Center, V::Baseline) => ", justify: \"C\"",
+        (H::Right, V::Baseline) => ", justify: \"R\"",
+        (H::Middle, _) | (H::Center, V::Middle) => ", justify: \"MC\"",
+        (H::Left, V::Middle) => ", justify: \"ML\"",
+        (H::Right, V::Middle) => ", justify: \"MR\"",
+        (H::Left, V::Top) => ", justify: \"TL\"",
+        (H::Center, V::Top) => ", justify: \"TC\"",
+        (H::Right, V::Top) => ", justify: \"TR\"",
+        (H::Center, V::Bottom) => ", justify: \"BC\"",
+        (H::Right, V::Bottom) => ", justify: \"BR\"",
+        _ => "",
+    }
+}
+
+fn emit_text_js(e: &EntityType, target: &str, layer: &str, linetype_opt: &str, code: &mut String) -> Result<bool, &'static str> {
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + linetype_opt;
     match e {
         EntityType::Text(t) => {
             let (x, y) = crate::text_anchor_ocs(t);
@@ -448,9 +552,10 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) ->
                 return Err("Text(invalid_value)");
             };
             let rot = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
+            let justify = text_justify_opt(t);
             let _ = writeln!(
                 code,
-                "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {}{color_opt} }});",
+                "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {}{justify}{color_opt} }});",
                 fmt_num(x),
                 fmt_num(y),
                 js_str(&clean),
@@ -473,9 +578,13 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) ->
             } else {
                 0.0
             };
+            let rot_opt = match quantize_for_fmt(m.rotation.to_degrees().rem_euclid(360.0)) {
+                Some(deg) if deg != 0.0 && deg < 360.0 => format!(", rotation: {}", fmt_num(deg)),
+                _ => String::new(),
+            };
             let _ = writeln!(
                 code,
-                "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {}{color_opt} }});",
+                "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {}{rot_opt}{color_opt} }});",
                 fmt_num(x),
                 fmt_num(y),
                 js_str(&clean),
@@ -690,8 +799,83 @@ pub(super) fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &st
         .collect()
 }
 
-fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, include_code: bool) -> (Vec<Value>, HashMap<String, String>) {
+/// Returns the `d.linetype(...)` call that recreates a layer's linetype, or
+/// `None` when `cad.Drawing` cannot rebuild it (shape/text elements, a name it
+/// rejects, or a pattern outside 1..12 plain lengths).
+fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
+    let lt = doc.line_types.get(name)?;
+    let name_ok = !lt.name.is_empty()
+        && lt.name.trim() == lt.name
+        && lt.name.encode_utf16().count() <= 255
+        && !lt.name.contains(is_forbidden_cad_char);
+    if !name_ok
+        || !(1..=12).contains(&lt.elements.len())
+        || lt.elements.iter().any(|e| e.complex.is_some())
+        || lt.description.chars().any(char::is_control)
+    {
+        return None;
+    }
+    // Validate the values the code will hold, the way `d.linetype` checks
+    // them on replay: at least one non-zero length and a finite total.
+    let pattern_q = lt.elements.iter().map(|e| quantize_for_fmt(e.length)).collect::<Option<Vec<f64>>>()?;
+    if !pattern_q.iter().any(|&v| v != 0.0) || !pattern_q.iter().map(|v| v.abs()).sum::<f64>().is_finite() {
+        return None;
+    }
+    let pattern: Vec<String> = pattern_q.iter().map(|&v| fmt_num(v)).collect();
+    let desc = if lt.description.is_empty() {
+        String::new()
+    } else {
+        format!(", {{ description: {} }}", js_str(&lt.description))
+    };
+    Some(format!("d.linetype({}, [{}]{desc});", js_str(&lt.name), pattern.join(", ")))
+}
+
+/// Layer linetype option for `d.layer(...)`. Continuous (the default) needs no
+/// option; a custom linetype is defined once in `defs`. A linetype that cannot
+/// be rebuilt is left out and counted in `lost`.
+pub(super) fn layer_linetype_opt(doc: &CadDocument, name: &str, defs: &mut Vec<(String, String)>, lost: &mut usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || ["continuous", "bylayer", "byblock"].iter().any(|s| trimmed.eq_ignore_ascii_case(s)) {
+        return String::new();
+    }
+    let key = trimmed.to_ascii_uppercase();
+    if let Some((_, def)) = defs.iter().find(|(k, _)| *k == key) {
+        return if def.is_empty() { lost_linetype(lost) } else { linetype_ref(doc, trimmed) };
+    }
+    match linetype_def_js(doc, trimmed) {
+        Some(def) => {
+            defs.push((key, def));
+            linetype_ref(doc, trimmed)
+        }
+        None => {
+            defs.push((key, String::new()));
+            lost_linetype(lost)
+        }
+    }
+}
+
+fn linetype_ref(doc: &CadDocument, name: &str) -> String {
+    let stored = doc.line_types.get(name).map_or(name, |lt| lt.name.as_str());
+    format!(", linetype: {}", js_str(stored))
+}
+
+fn lost_linetype(lost: &mut usize) -> String {
+    *lost += 1;
+    String::new()
+}
+
+struct EmittedLayers {
+    json: Vec<Value>,
+    map: HashMap<String, String>,
+    lost_linetypes: usize,
+    linetype_defs: Vec<(String, String)>,
+}
+
+fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, include_code: bool, entity_linetypes: &[&str]) -> EmittedLayers {
     let mut layers_json = Vec::new();
+    let mut linetype_defs: Vec<(String, String)> = Vec::new();
+    let mut layer_code = String::new();
+    let mut lost_linetypes = 0usize;
     let mut layer_map: HashMap<String, String> = HashMap::new();
     let mut used_lower: HashSet<String> = HashSet::new();
     used_lower.insert("0".to_owned());
@@ -737,11 +921,39 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
                 acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
                 _ => String::new(),
             };
+            let linetype = layer_linetype_opt(doc, &ly.line_type, &mut linetype_defs, &mut lost_linetypes);
             let plot = if ly.is_plottable { "" } else { ", plot: false" };
-            let _ = writeln!(code, "d.layer({}, {{ color: {color}{weight}{plot} }});", js_str(&safe));
+            let _ = writeln!(layer_code, "d.layer({}, {{ color: {color}{weight}{linetype}{plot} }});", js_str(&safe));
         }
     }
-    (layers_json, layer_map)
+    // Linetypes that objects set for themselves. A loss is counted per object
+    // when it is emitted, not here.
+    let mut unused = 0usize;
+    for name in entity_linetypes {
+        let _ = layer_linetype_opt(doc, name, &mut linetype_defs, &mut unused);
+    }
+    // Linetypes must exist before the layers that use them.
+    for (_, def) in linetype_defs.iter().filter(|(_, def)| !def.is_empty()) {
+        let _ = writeln!(code, "{def}");
+    }
+    code.push_str(&layer_code);
+    EmittedLayers { json: layers_json, map: layer_map, lost_linetypes, linetype_defs }
+}
+
+/// Linetype names set by the objects that will be emitted: the visible
+/// entities and the members of the blocks they insert.
+fn entity_linetype_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]) -> Vec<&'a str> {
+    let mut names: Vec<&str> = entities.iter().map(|e| e.common().linetype.as_str()).collect();
+    let referenced: HashSet<String> = entities
+        .iter()
+        .filter_map(|e| cad_kernel::as_insert(e).map(|ins| ins.block_name.to_ascii_lowercase()))
+        .collect();
+    for br in doc.block_records.iter().filter(|br| referenced.contains(&br.name.to_ascii_lowercase())) {
+        names.extend(br.entity_handles.iter().filter_map(|&h| doc.get_entity(h)).map(|e| e.common().linetype.as_str()));
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 fn emit_referenced_blocks(
@@ -778,10 +990,21 @@ fn emit_referenced_blocks(
         for &h in &br.entity_handles {
             let Some(ent) = doc.get_entity(h) else { continue };
             let layer = ctx.safe_layer(&ent.common().layer);
-            let emitted = emit_curve_js(ent, "b", &layer, &mut body).unwrap_or(false)
-                || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
+            let lt = ctx.entity_linetype_opt(doc, ent.common());
+            // Keep a specific reason (e.g. "Circle(tilted_ocs)") when a member
+            // is refused, so loss_report says why it was dropped.
+            let mut refused: Option<&'static str> = None;
+            let emitted = match emit_curve_js(ent, "b", &layer, &lt, &mut body) {
+                Ok(done) => done,
+                Err(reason) => {
+                    refused = Some(reason);
+                    false
+                }
+            } || emit_text_js(ent, "b", &layer, &lt, &mut body).unwrap_or(false);
             if emitted {
                 count += 1;
+            } else if let Some(reason) = refused {
+                ctx.skip(reason);
             } else {
                 // Referenced blocks are decompiled separately from top-level entities.
                 // Keep unsupported members visible in loss_report instead of silently dropping them.
@@ -805,6 +1028,7 @@ fn emit_referenced_blocks(
 }
 
 fn emit_single_entity(
+    doc: &CadDocument,
     e: &EntityType,
     scene: &NormalizedScene,
     ctx: &mut EmitCtx,
@@ -826,7 +1050,8 @@ fn emit_single_entity(
         if let Some(list) = entities_json.as_mut() {
             list.push(j);
         }
-        match emit_curve_js(e, "d", &safe_layer, code) {
+        let lt = ctx.entity_linetype_opt(doc, c);
+        match emit_curve_js(e, "d", &safe_layer, &lt, code) {
             Ok(true) => ctx.emitted_count += 1,
             Ok(false) => ctx.skip(&entity_type_label(e)),
             Err(reason) => ctx.skip(reason),
@@ -846,7 +1071,8 @@ fn emit_single_entity(
                 apply_json_color(&mut rec, color);
                 list.push(rec);
             }
-            match emit_text_js(e, "d", &safe_layer, code) {
+            let lt = ctx.entity_linetype_opt(doc, c);
+            match emit_text_js(e, "d", &safe_layer, &lt, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("Text(invalid)"),
             }
@@ -862,7 +1088,8 @@ fn emit_single_entity(
                 apply_json_color(&mut rec, color);
                 list.push(rec);
             }
-            match emit_text_js(e, "d", &safe_layer, code) {
+            let lt = ctx.entity_linetype_opt(doc, c);
+            match emit_text_js(e, "d", &safe_layer, &lt, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("MText(invalid)"),
             }
@@ -1204,7 +1431,6 @@ pub(super) fn decompile_document_with_opts(
     if opts.include_code {
         let _ = writeln!(code, "const d = new cad.Drawing({{ units: {} }});", js_str(&code_units));
     }
-    let (layers_json, layer_map) = emit_layers(doc, scene, &mut code, opts.include_code);
     let visible_entities: Vec<&EntityType> = collect_layout_entities(doc, &scene.active_layout)
         .into_iter()
         .filter(|e| {
@@ -1212,6 +1438,9 @@ pub(super) fn decompile_document_with_opts(
             !c.invisible && (opts.include_hidden || !scene.is_layer_hidden(&c.layer))
         })
         .collect();
+    let entity_linetypes = entity_linetype_names(doc, &visible_entities);
+    let layers = emit_layers(doc, scene, &mut code, opts.include_code, &entity_linetypes);
+    let (layers_json, layer_map, lost_linetypes) = (layers.json, layers.map, layers.lost_linetypes);
 
     let mut ctx = EmitCtx {
         layer_map,
@@ -1220,7 +1449,11 @@ pub(super) fn decompile_document_with_opts(
         skipped_by_type: BTreeMap::new(),
         skipped_count: 0,
         emitted_count: 0,
+        linetype_defs: layers.linetype_defs,
     };
+    for _ in 0..lost_linetypes {
+        ctx.skip("LAYER_LINETYPE");
+    }
     let blocks_json = emit_referenced_blocks(
         doc,
         &visible_entities,
@@ -1239,7 +1472,7 @@ pub(super) fn decompile_document_with_opts(
             entities_json: &mut entities_json,
             code: dst_code,
         };
-        emit_single_entity(e, scene, &mut ctx, &mut target);
+        emit_single_entity(doc, e, scene, &mut ctx, &mut target);
         if !opts.include_code {
             scratch_code.clear();
         }

@@ -4,6 +4,7 @@ use super::{
 };
 use crate::expander::{insert_entity, resolve_block_record};
 use acadrust::{
+    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType},
     tables::BlockRecord, CadDocument, EntityType, Handle, LwPolyline, Vector2, Vector3,
 };
 
@@ -24,6 +25,30 @@ pub(super) fn non_negative(v: f64, field: &str) -> Result<f64, String> {
         Ok(v)
     } else {
         Err(format!("{field} must be finite and non-negative"))
+    }
+}
+
+/// The space between the lines of a leader and its text, in text heights.
+const TEXT_GAP: f64 = 0.4;
+
+/// Put the text of a leader whose lines end at its base point beside that point. It continues the
+/// lines, so it is on their left when every tip is on the right.
+fn text_beside_lines(ml: &mut MultiLeader, on_left: bool) {
+    let (corner, align, side) = if on_left {
+        (TextAttachmentPointType::TopRight, TextAlignmentType::Right, -1.)
+    } else {
+        (TextAttachmentPointType::TopLeft, TextAlignmentType::Left, 1.)
+    };
+    // AutoCAD draws the text from this corner. The builder leaves it at the center.
+    (ml.text_attachment_point, ml.text_alignment) = (corner, align);
+    let c = &mut ml.context;
+    (c.text_attachment_point, c.text_alignment) = (corner, align);
+    c.landing_gap = c.text_height * TEXT_GAP;
+    // Attached at its middle, so the top of the text is half its height above the lines.
+    let by = Vector3::new(side * c.landing_gap, c.text_height * 0.5, 0.);
+    c.text_location = c.content_base_point + by;
+    for root in &mut c.leader_roots {
+        root.direction = Vector3::new(side, 0., 0.);
     }
 }
 
@@ -230,25 +255,9 @@ pub(super) fn add_item(
             {
                 return Err("wipeout requires 3..4096 distinct finite boundary vertices".into());
             }
-            let mut min_x = f64::INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            let mut twice_area = 0.0_f64;
-            // A local origin keeps large drawing coordinates out of the
-            // products: e.g. georeferenced vertices can be far from (0, 0)
-            // even though the mask's extent is only a few drawing units.
-            let [origin_x, origin_y] = points[0];
-            for i in 0..points.len() {
-                let a = points[i];
-                let b = points[(i + 1) % points.len()];
-                min_x = min_x.min(a[0]);
-                min_y = min_y.min(a[1]);
-                max_x = max_x.max(a[0]);
-                max_y = max_y.max(a[1]);
-                twice_area += (a[0] - origin_x) * (b[1] - origin_y)
-                    - (b[0] - origin_x) * (a[1] - origin_y);
-            }
+            let [min_x, min_y, max_x, max_y] = cad_kernel::entity_geom::hatch::loop_bbox(&points)
+                .ok_or("wipeout boundary must enclose non-zero area")?;
+            let twice_area = 2.0 * cad_kernel::contour_signed_area(&points);
             let width = max_x - min_x;
             let height = max_y - min_y;
             if !width.is_finite()
@@ -495,8 +504,10 @@ pub(super) fn add_item(
             {
                 return Err("expected 1..32 tips and plain multileader text".into());
             }
+            // A line that ends inside the gap on the right does not reach a text on the right.
+            let on_left = points.iter().all(|tip| tip[0] - at[0] > height * TEXT_GAP);
             let mut builder = acadrust::entities::MultiLeaderBuilder::new()
-                .text(&value, point([at[0] + height * 0.4, at[1]]))
+                .text(&value, point(at))
                 .text_height(positive(height, "height")?)
                 .arrowhead_size(positive(arrow_size.unwrap_or(height), "arrow_size")?)
                 .landing(false)
@@ -509,9 +520,9 @@ pub(super) fn add_item(
             ml.style_handle = resolve_default_mleader_style_handle(doc);
             ml.text_style_handle = text_style_handle;
             ml.context.text_style_handle = text_style_handle;
-            ml.context.content_base_point = point(at);
             ml.context.leader_roots[0].connection_point = point(at);
             ml.context.leader_roots[0].landing_distance = 0.;
+            text_beside_lines(&mut ml, on_left);
             EntityType::MultiLeader(Box::new(ml))
         }
         Table {

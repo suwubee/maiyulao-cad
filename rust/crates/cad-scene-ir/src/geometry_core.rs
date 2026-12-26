@@ -1145,6 +1145,11 @@ pub fn leaf_entity_bbox_mat4_scaled(
         EntityType::Unknown(_) | EntityType::Extended(_) => {
             leaf_custom_or_proxy_bbox(e, decode_ctx, dim_scale).and_then(transform_raw_box)
         }
+        // Its own bounds leave out the text. Without text, the text point can be an unused zero.
+        EntityType::MultiLeader(ml) if ml.text().is_some_and(|text| !text.is_empty()) => {
+            crate::entity_geom::leader::extract_multileader(ml, decode_ctx, 1.0, |x, y| world.apply_xy(x, y))
+                .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]))
+        }
         _ => {
             // Preserves existing `e.bounding_box()` + `is_zero` semantics (including `3DFACE`).
             let bb = e.bounding_box();
@@ -1178,6 +1183,17 @@ pub fn entity_raw_bbox_2d_with_ctx_scaled(
     dim_scale: f64,
 ) -> Option<(f64, f64, f64, f64)> {
     leaf_entity_bbox_mat4_scaled(e, &crate::transform::Mat4::IDENTITY, true, decode_ctx, dim_scale)
+}
+
+/// Bounds of the same definition, text and anonymous-block points used by Scene IR.
+/// Project each point before taking extrema so a rotated dimension stays tight.
+pub fn dimension_bounds_2d(
+    doc: &CadDocument,
+    entity: &EntityType,
+    dim: &acadrust::entities::Dimension,
+    project: impl Fn(f64, f64) -> (f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    point_bounds(dimension_bbox_points_2d(doc, entity, dim).into_iter().map(|(x, y)| project(x, y)))
 }
 
 pub fn dimension_bbox_points_2d(
@@ -1260,56 +1276,54 @@ pub fn dimension_bbox_points_2d(
     // 3. Anonymous `*D` block geometry (when present) OR blockless exploded geometry
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let bname = base.block_name.trim();
-    if !bname.is_empty() {
-        if let Some(dbr) = doc.block_records.get(bname) {
-            let dbp = cad_kernel::block_base_point(doc, bname);
-            let ox = base.insertion_point.x - dbp.x;
-            let oy = base.insertion_point.y - dbp.y;
-            let shift_x = if ox.is_finite() { ox } else { 0.0 };
-            let shift_y = if oy.is_finite() { oy } else { 0.0 };
-            for &bh in dbr.entity_handles.iter().take(256) {
-                let Some(be) = doc.get_entity(bh) else {
-                    continue;
-                };
-                if be.common().invisible {
-                    continue;
+    if let Some(dbr) = crate::explode::dimension_graphics_block(doc, bname) {
+        let dbp = cad_kernel::block_base_point(doc, bname);
+        let ox = base.insertion_point.x - dbp.x;
+        let oy = base.insertion_point.y - dbp.y;
+        let shift_x = if ox.is_finite() { ox } else { 0.0 };
+        let shift_y = if oy.is_finite() { oy } else { 0.0 };
+        for &bh in dbr.entity_handles.iter().take(256) {
+            let Some(be) = doc.get_entity(bh) else {
+                continue;
+            };
+            if be.common().invisible {
+                continue;
+            }
+            match be {
+                EntityType::Text(t) => {
+                    let font = doc_style_primary_font(doc, &t.style);
+                    if let Some(corners) =
+                        text_visual_corners_2d_with_font(t, &decode_ctx, font)
+                    {
+                        for (cx, cy) in corners {
+                            push_valid(cx + shift_x, cy + shift_y);
+                        }
+                    }
                 }
-                match be {
-                    EntityType::Text(t) => {
-                        let font = doc_style_primary_font(doc, &t.style);
-                        if let Some(corners) =
-                            text_visual_corners_2d_with_font(t, &decode_ctx, font)
-                        {
-                            for (cx, cy) in corners {
-                                push_valid(cx + shift_x, cy + shift_y);
-                            }
+                EntityType::MText(m) => {
+                    let font = doc_style_primary_font(doc, &m.style);
+                    if let Some(corners) =
+                        mtext_visual_corners_2d_with_font(m, &decode_ctx, font)
+                    {
+                        for (cx, cy) in corners {
+                            push_valid(cx + shift_x, cy + shift_y);
                         }
                     }
-                    EntityType::MText(m) => {
-                        let font = doc_style_primary_font(doc, &m.style);
-                        if let Some(corners) =
-                            mtext_visual_corners_2d_with_font(m, &decode_ctx, font)
-                        {
-                            for (cx, cy) in corners {
-                                push_valid(cx + shift_x, cy + shift_y);
-                            }
-                        }
-                    }
-                    EntityType::Point(_) => {
-                        // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools)
-                    }
-                    _ => {
-                        if let Some((bx0, by0, bx1, by1)) =
-                            entity_raw_bbox_2d_with_ctx_scaled(be, &decode_ctx, doc.header.dim_scale)
-                        {
-                            push_valid(bx0 + shift_x, by0 + shift_y);
-                            push_valid(bx1 + shift_x, by1 + shift_y);
-                        }
+                }
+                EntityType::Point(_) => {
+                    // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools)
+                }
+                _ => {
+                    if let Some((bx0, by0, bx1, by1)) =
+                        entity_raw_bbox_2d_with_ctx_scaled(be, &decode_ctx, doc.header.dim_scale)
+                    {
+                        push_valid(bx0 + shift_x, by0 + shift_y);
+                        push_valid(bx1 + shift_x, by1 + shift_y);
                     }
                 }
             }
         }
-    } else if crate::explode::is_blockless_dimension(doc, dim_ent) {
+    } else {
         for sub in crate::explode::explode_blockless_dimension(doc, dim_ent) {
             match sub {
                 EntityType::Line(ln) => {
@@ -1611,28 +1625,7 @@ pub fn compute_block_bbox_rec(
                     }
                 }
                 EntityType::AttributeDefinition(_) => None,
-                EntityType::Dimension(d) => {
-                    let pts = dimension_bbox_points_2d(doc, e, d);
-                    if pts.is_empty() {
-                        None
-                    } else {
-                        let mut x0 = f64::INFINITY;
-                        let mut y0 = f64::INFINITY;
-                        let mut x1 = f64::NEG_INFINITY;
-                        let mut y1 = f64::NEG_INFINITY;
-                        for (px, py) in pts {
-                            x0 = x0.min(px);
-                            y0 = y0.min(py);
-                            x1 = x1.max(px);
-                            y1 = y1.max(py);
-                        }
-                        if is_finite_box((x0, y0, x1, y1)) {
-                            Some((x0, y0, x1, y1))
-                        } else {
-                            None
-                        }
-                    }
-                }
+                EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
                 _ => entity_raw_bbox_2d_with_ctx_scaled(e, decode_ctx, doc.header.dim_scale),
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
@@ -1800,28 +1793,7 @@ pub fn expand_insert_boxes_rec(
                 EntityType::AttributeDefinition(_) => {}
                 _ => {
                     let raw_bb = match be {
-                        EntityType::Dimension(d) => {
-                            let pts = dimension_bbox_points_2d(doc, be, d);
-                            if pts.is_empty() {
-                                None
-                            } else {
-                                let mut x0 = f64::INFINITY;
-                                let mut y0 = f64::INFINITY;
-                                let mut x1 = f64::NEG_INFINITY;
-                                let mut y1 = f64::NEG_INFINITY;
-                                for (px, py) in pts {
-                                    x0 = x0.min(px);
-                                    y0 = y0.min(py);
-                                    x1 = x1.max(px);
-                                    y1 = y1.max(py);
-                                }
-                                if is_finite_box((x0, y0, x1, y1)) {
-                                    Some((x0, y0, x1, y1))
-                                } else {
-                                    None
-                                }
-                            }
-                        }
+                        EntityType::Dimension(d) => dimension_bounds_2d(doc, be, d, |x, y| (x, y)),
                         _ => entity_raw_bbox_2d_with_ctx_scaled(be, decode_ctx, doc.header.dim_scale),
                     };
                     if let Some((bx0, by0, bx1, by1)) = raw_bb {
@@ -1995,10 +1967,6 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             (x, y)
         }
     };
-    let box_of_pts = |pts: &[(f64, f64)]| -> Option<(f64, f64, f64, f64)> {
-        point_bounds(pts.iter().map(|&(x, y)| apply_r(x, y)))
-    };
-
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let rot_mat = if do_rot {
         crate::transform::Mat4::from_affine2d([cos_a, -sin_a, sin_a, cos_a, 0.0, 0.0])
@@ -2010,10 +1978,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             crate::entity_geom::leader::extract_multileader(ml, &decode_ctx, 1.0, apply_r)
                 .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]))
         }
-        EntityType::Dimension(d) => {
-            let pts = dimension_bbox_points_2d(doc, e, d);
-            box_of_pts(&pts)
-        }
+        EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, apply_r),
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other)?;
             // Exact 3D Mat4 leaf-level traversal for small/moderate blocks (<= 2048 leaf entities)
@@ -2068,7 +2033,8 @@ pub struct SmartBBoxResult {
 
 #[derive(Clone, Copy)]
 struct CompBox {
-    count: usize,
+    seed_count: usize,
+    raw_count: usize,
     bb: (f64, f64, f64, f64),
     all_text: bool,
 }
@@ -2096,7 +2062,7 @@ fn safe_box_area(bb: (f64, f64, f64, f64)) -> f64 {
 fn mark_outlier_clusters(
     comps: &std::collections::BTreeMap<usize, CompBox>,
     main_root: usize,
-    total_count: usize,
+    total_seeds: usize,
 ) -> std::collections::HashSet<usize> {
     let mut ejected = std::collections::HashSet::new();
     let Some(main_c) = comps.get(&main_root) else {
@@ -2111,8 +2077,8 @@ fn mark_outlier_clusters(
         if root == main_root {
             continue;
         }
-        // Protect non-trivial sub-sheets (> 1/8 of main cluster) and enclosing outer frames.
-        if c.count * 8 > main_c.count {
+        // Protect non-trivial sub-sheets (> 1/8 of main cluster's spatial cells) and enclosing outer frames.
+        if c.raw_count > 2 && c.seed_count * 8 > main_c.seed_count {
             continue;
         }
         let encloses_main = c.bb.0 <= main_bb.0 + tol
@@ -2123,9 +2089,9 @@ fn mark_outlier_clusters(
             continue;
         }
         let dist = rect_gap_dist(c.bb, main_bb);
-        let is_extreme_island = c.count <= 2 && dist > 20.0 * main_diag;
-        // Protect >= 5% sub-sheets, except 1-2 entity islands far past 20x the main diagonal.
-        if !is_extreme_island && c.count * 20 >= total_count {
+        let is_extreme_island = c.raw_count <= 2 && dist > 20.0 * main_diag;
+        // Protect >= 5% spatial sub-sheets, except 1-2 entity islands far past 20x the main diagonal.
+        if !is_extreme_island && c.seed_count * 20 >= total_seeds {
             continue;
         }
         let union_bb = (
@@ -2178,6 +2144,91 @@ pub fn compute_smart_bbox_with_stats(
     compute_smart_bbox_with_stats_and_kinds(boxes, None)
 }
 
+fn estimate_dedup_core_spans(boxes: &[(f64, f64, f64, f64)]) -> (f64, f64, Vec<bool>, usize) {
+    let mut raw_diags: Vec<f64> = boxes
+        .iter()
+        .map(|&(x0, y0, x1, y1)| (x1 - x0).hypot(y1 - y0))
+        .filter(|d| d.is_finite() && *d > 1e-9)
+        .collect();
+    let ref_span = if raw_diags.is_empty() {
+        1e-6
+    } else {
+        raw_diags.sort_by(|a, b| a.total_cmp(b));
+        // Trim at most the top 2 extreme diagonals (e.g. a corrupted 1e9 text or unclipped ray),
+        // then take the arc-length-weighted median so even 99% micro-crumbs cannot drown out real strokes.
+        let slice = if raw_diags.len() > 4 {
+            &raw_diags[..raw_diags.len() - 2]
+        } else {
+            &raw_diags[..]
+        };
+        let total_len: f64 = slice.iter().copied().sum();
+        if total_len > 1e-9 {
+            let half = total_len * 0.5;
+            let mut acc = 0.0;
+            let mut w_med = slice[slice.len() / 2];
+            for &d in slice {
+                acc += d;
+                if acc >= half {
+                    w_med = d;
+                    break;
+                }
+            }
+            w_med
+        } else {
+            slice[slice.len() / 2]
+        }
+    };
+    let micro_cell = (ref_span * 0.1).max(1e-6);
+    let q_micro = |v: f64| -> i64 { (v / micro_cell).floor().clamp(-1e12, 1e12) as i64 };
+    let mut micro_boxes: HashMap<(i64, i64, i64, i64), (f64, f64, f64, f64)> = HashMap::new();
+    let mut is_unique_micro = Vec::with_capacity(boxes.len());
+    for &(x0, y0, x1, y1) in boxes {
+        let k = (q_micro(x0), q_micro(y0), q_micro(x1), q_micro(y1));
+        match micro_boxes.entry(k) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let bb = o.get_mut();
+                bb.0 = bb.0.min(x0);
+                bb.1 = bb.1.min(y0);
+                bb.2 = bb.2.max(x1);
+                bb.3 = bb.3.max(y1);
+                is_unique_micro.push(false);
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((x0, y0, x1, y1));
+                is_unique_micro.push(true);
+            }
+        }
+    }
+    let u_len = micro_boxes.len();
+    let mut diags: Vec<f64> = Vec::with_capacity(u_len);
+    let mut pts_x: Vec<f64> = Vec::with_capacity(u_len * 2);
+    let mut pts_y: Vec<f64> = Vec::with_capacity(u_len * 2);
+    for &(x0, y0, x1, y1) in micro_boxes.values() {
+        let d = (x1 - x0).hypot(y1 - y0);
+        if d.is_finite() && d > 1e-9 {
+            diags.push(d);
+        }
+        pts_x.push(x0);
+        pts_x.push(x1);
+        pts_y.push(y0);
+        pts_y.push(y1);
+    }
+    let median_entity_span = if diags.is_empty() {
+        1e-6
+    } else {
+        diags.sort_by(|a, b| a.total_cmp(b));
+        diags[diags.len() / 2]
+    };
+    pts_x.sort_by(|a, b| a.total_cmp(b));
+    pts_y.sort_by(|a, b| a.total_cmp(b));
+    let p25_x = pts_x[pts_x.len() / 4];
+    let p75_x = pts_x[((pts_x.len() * 3) / 4).min(pts_x.len() - 1)];
+    let p25_y = pts_y[pts_y.len() / 4];
+    let p75_y = pts_y[((pts_y.len() * 3) / 4).min(pts_y.len() - 1)];
+    let core_diag = (p75_x - p25_x).hypot(p75_y - p25_y).max(median_entity_span);
+    (median_entity_span, core_diag, is_unique_micro, u_len)
+}
+
 pub fn compute_smart_bbox_with_stats_and_kinds(
     boxes: &[(f64, f64, f64, f64)],
     text_like: Option<&[bool]>,
@@ -2220,45 +2271,22 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
         // 3) Reject ONLY tiny isolated dots/slivers (`diag < median_entity_span * 0.05`) that lie
         //    `> 8 * main_cluster_diag` outside the main cluster. Any continuous geometry or rotated
         //    frame border (even rotated 35 deg or spanning 85% blank space) is 100% preserved.
-        let mut diags: Vec<f64> = Vec::with_capacity(n);
-        let mut pts_x: Vec<f64> = Vec::with_capacity(n * 2);
-        let mut pts_y: Vec<f64> = Vec::with_capacity(n * 2);
-        for &(x0, y0, x1, y1) in boxes {
-            let d = (x1 - x0).hypot(y1 - y0);
-            if d.is_finite() && d > 1e-9 {
-                diags.push(d);
-            }
-            pts_x.push(x0);
-            pts_x.push(x1);
-            pts_y.push(y0);
-            pts_y.push(y1);
-        }
-        let median_entity_span = if diags.is_empty() {
-            1e-6
-        } else {
-            diags.sort_by(|a, b| a.total_cmp(b));
-            diags[diags.len() / 2]
-        };
-
-        pts_x.sort_by(|a, b| a.total_cmp(b));
-        pts_y.sort_by(|a, b| a.total_cmp(b));
-        let p25_x = pts_x[pts_x.len() / 4];
-        let p75_x = pts_x[((pts_x.len() * 3) / 4).min(pts_x.len() - 1)];
-        let p25_y = pts_y[pts_y.len() / 4];
-        let p75_y = pts_y[((pts_y.len() * 3) / 4).min(pts_y.len() - 1)];
-        let core_diag = (p75_x - p25_x).hypot(p75_y - p25_y).max(median_entity_span);
+        let (median_entity_span, core_diag, is_unique_micro, total_micro) =
+            estimate_dedup_core_spans(boxes);
 
         let cluster_tol = (core_diag * 0.25).max(median_entity_span * 10.0).max(1e-6);
         let cell_sz = (cluster_tol * 0.25).max(1e-6);
         struct SeedAcc {
             count: usize,
+            micro_count: usize,
             bb: (f64, f64, f64, f64),
         }
         let mut seed_map: HashMap<(u8, i64, i64, i64, i64), usize> = HashMap::new();
         let mut seeds: Vec<SeedAcc> = Vec::new();
         let mut box_to_seed: Vec<usize> = Vec::with_capacity(n);
         let q_cell = |v: f64| -> i64 { (v / cell_sz).floor().clamp(-1e12, 1e12) as i64 };
-        for &(x0, y0, x1, y1) in boxes {
+        for (bi, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
+            let m_vote = usize::from(is_unique_micro[bi]);
             let key = if (x1 - x0).max(y1 - y0) <= cell_sz {
                 let cx = 0.5 * (x0 + x1);
                 let cy = 0.5 * (y0 + y1);
@@ -2270,6 +2298,7 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
                 Some(&idx) => {
                     let s = &mut seeds[idx];
                     s.count += 1;
+                    s.micro_count += m_vote;
                     s.bb.0 = s.bb.0.min(x0);
                     s.bb.1 = s.bb.1.min(y0);
                     s.bb.2 = s.bb.2.max(x1);
@@ -2281,6 +2310,7 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
                     seed_map.insert(key, idx);
                     seeds.push(SeedAcc {
                         count: 1,
+                        micro_count: m_vote,
                         bb: (x0, y0, x1, y1),
                     });
                     idx
@@ -2317,11 +2347,13 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
         for (i, s) in seeds.iter().enumerate() {
             let root = labels[i];
             let ent = comps.entry(root).or_insert(CompBox {
-                count: 0,
+                seed_count: 0,
+                raw_count: 0,
                 bb: s.bb,
                 all_text: text_like.is_some(),
             });
-            ent.count += s.count;
+            ent.seed_count += s.micro_count;
+            ent.raw_count += s.count;
             ent.bb.0 = ent.bb.0.min(s.bb.0);
             ent.bb.1 = ent.bb.1.min(s.bb.1);
             ent.bb.2 = ent.bb.2.max(s.bb.2);
@@ -2338,7 +2370,7 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
         }
 
         let Some((&main_root, main_comp)) = comps.iter().max_by(|(_, a), (_, b)| {
-            a.count.cmp(&b.count).then_with(|| {
+            a.seed_count.cmp(&b.seed_count).then_with(|| {
                 let aa = (a.bb.2 - a.bb.0) * (a.bb.3 - a.bb.1);
                 let ba = (b.bb.2 - b.bb.0) * (b.bb.3 - b.bb.1);
                 aa.total_cmp(&ba)
@@ -2358,7 +2390,7 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
             .max(core_diag)
             .max(1e-6);
 
-        let ejected_clusters = mark_outlier_clusters(&comps, main_root, n);
+        let ejected_clusters = mark_outlier_clusters(&comps, main_root, total_micro);
         excluded_outlier_clusters = ejected_clusters.len();
 
         let tiny_diag_thresh = median_entity_span * 0.05;
