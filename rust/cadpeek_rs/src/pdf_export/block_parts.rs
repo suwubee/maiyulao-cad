@@ -505,7 +505,7 @@ mod tests {
         let id = pdf.get_pages()[&1];
         let resources = pdf.get_page_resources(id).unwrap().0.unwrap();
         let mut page = Page { pdf: &pdf, strokes: Vec::new(), forms: Vec::new(), mark: String::new() };
-        page.read(&pdf.get_page_content(id).unwrap(), resources, UNMOVED);
+        page.read(&pdf.get_page_content(id), resources, UNMOVED);
         (page.strokes, page.forms)
     }
 
