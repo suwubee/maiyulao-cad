@@ -1,54 +1,25 @@
-"""Findings of the survey, each repeated on public drawings."""
-import collections, concurrent.futures as cf, glob, json, os, subprocess, sys, time
-EXE = sys.argv[1]
-def run(*a, timeout=200):
-    t = time.time()
-    try: r = subprocess.run([EXE, *a, "--json"], capture_output=True, text=True, errors="replace", timeout=timeout)
-    except subprocess.TimeoutExpired: return None, "timeout", timeout
-    try: return json.loads(r.stdout), r.stderr[-300:], time.time() - t
-    except ValueError: return None, (r.stdout + r.stderr)[-300:], time.time() - t
-files = sorted(f for f in glob.glob("corpus/corpus/**/*", recursive=True) if f.lower().endswith((".dwg", ".dxf")))
-print(len(files), "files")
-short = lambda f: f.replace("corpus/corpus/", "")
-print("## A. hatches that count for no area")
-def hatch(f):
-    q, e, _ = run("query", f, "--type", "HATCH", "--limit", "2")
-    if q is None: return f, "query failed " + e[:100], None, None
-    n = next((q[k] for k in ("total_matches", "hit_count", "total") if isinstance(q.get(k), int)), None)
-    if n == 0: return f, 0, None, None
-    m, e, _ = run("measure", f)
-    if m is None: return f, n, "measure failed " + e[:100], None
-    first = (q.get("entities") or q.get("hits") or q.get("instances") or [None])[0]
-    return f, n, {k: m.get(k) for k in ("hatch_area", "active_layout", "degraded", "degraded_reasons", "area_certainty", "excluded_nonplot_layers")}, first
-with cf.ThreadPoolExecutor(4) as ex: rows = list(ex.map(hatch, files))
-seen = collections.Counter()
-for f, n, m, first in rows:
-    kind = "no hatch" if n == 0 else "failed" if m is None or isinstance(m, str) else "zero" if not m["hatch_area"] else "ok"
-    seen[kind] += 1
-    if kind == "zero" or kind == "failed" and seen[kind] < 6: print(kind, short(f), n, json.dumps(m, ensure_ascii=False)[:420]); 
-    if kind == "zero" and seen[kind] < 14: print("      ", json.dumps(first, ensure_ascii=False)[:700])
-print(seen)
-stem = collections.defaultdict(list)
-for f, n, m, _ in rows:
-    if isinstance(m, dict): stem[os.path.splitext(os.path.basename(f))[0].replace("_ascii", "").replace("_binary", "").replace("samples_", "")].append((f.rsplit(".", 1)[1], n, m["hatch_area"]))
-print("pairs that differ:"); [print("  ", k, v) for k, v in stem.items() if len({(a, b) for _, a, b in v}) > 1]
-print("## B. stated areas checked by audit")
-tot = collections.Counter()
-def audit(f): return f, run("audit", f)[0]
-with cf.ThreadPoolExecutor(4) as ex:
-    for f, a in ex.map(audit, files):
-        c = (a or {}).get("area_checks") or []
-        if not c: continue
-        s = collections.Counter(x["status"] for x in c); tot.update(s)
-        print(short(f), dict(s), "units", a.get("units_source"), a.get("inferred_scale")); [print("     ", json.dumps(x, ensure_ascii=False)[:200]) for x in c[:5]]
-print(tot)
-print("## C. fonts that inspect and render report")
-C = next(f for f in files if f.endswith("cad-data/canteen.dwg"))
-for args in (("inspect", C), ("render", C, "-o", "out/c.png"), ("doctor", C)):
-    d, e, t = run(*args); print(args[0], f"{t:.1f}s", json.dumps({k: v for k, v in (d or {}).items() if "font" in k or "shx" in k}, ensure_ascii=False)[:900], e[:200] if d is None else "")
-print("## D. comparing a drawing with a copy")
-for args in (("diff", C, C), ("diff", C, C, "-o", "out/d.png")):
-    d, e, t = run(*args); print(f"{t:.1f}s", json.dumps(d)[:300] if d else e)
-print("## E. PDF to DWG in the help")
-for args in (["render", "--help"], ["--help"]):
-    h = subprocess.run([EXE, *args], capture_output=True, text=True).stdout; print(args, [l.strip()[:200] for l in h.splitlines() if "pdf" in l.lower()][:14])
+"""What surrounds the texts whose stated area audit reports as wrong."""
+import collections, json, subprocess, sys
+EXE = sys.argv[1]; C = "corpus/corpus/permissive/cad-data/canteen.dwg"
+def run(*a):
+    r = subprocess.run([EXE, *a, "--json"], capture_output=True, text=True, errors="replace")
+    try: return json.loads(r.stdout)
+    except ValueError: print("FAILED", a, (r.stdout + r.stderr)[-400:]); return {}
+q = run("query", C, "--text", "m²", "--limit", "60")
+items = q.get("entities") or q.get("hits") or q.get("instances") or []
+print({k: v for k, v in q.items() if not isinstance(v, (list, dict))}); print(len(items)); [print(json.dumps(i, ensure_ascii=False)[:600]) for i in items[:4]]
+m = run("measure", C, "--loops", "--limit", "0"); rows = m.get("loops") or m.get("rows") or m.get("closed_loops") or []
+print("loop keys", list(m)[:40], len(rows)); print(json.dumps(rows[:1], ensure_ascii=False)[:900])
+kinds = collections.Counter()
+for i in items:
+    x0, y0, x1, y1 = i["bbox"]; cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    around = sorted((r for r in rows if r["bbox"][0] <= cx <= r["bbox"][2] and r["bbox"][1] <= cy <= r["bbox"][3]), key=lambda r: r["area"])
+    kinds[len(around)] += 1
+    print(i.get("text"), "h", i.get("height"), "layer", i.get("layer"), i.get("block_path"), i.get("insert_handle_path"), [round(v) for v in i["bbox"]])
+    for r in around[:4]: print("     ", round(r["area"] / 1e6, 3), r["source"], r["layer"], r.get("source_layers"), [round(v) for v in r["bbox"]], [t[:14] for t in r.get("contained_texts", [])[:5]], {k: str(v)[:140] for k, v in r.items() if k in ("handle", "handles", "origins", "measurement", "block_path", "insert_handle_path")})
+print(kinds)
+near = items[0]["bbox"] if items else [0, 0, 0, 0]
+box = ",".join(str(v) for v in (near[0] - 1500, near[1] - 1500, near[2] + 1500, near[3] + 1500))
+b = run("query", C, "--bbox=" + box, "--limit", "40")
+for e in (b.get("entities") or b.get("hits") or b.get("instances") or []): print("  near", e["etype"], e["layer"], e.get("block_path"), e.get("insert_handle_path"), [round(v) for v in e["bbox"]], e.get("text"), e.get("closed"), round((e.get("area") or 0) / 1e6, 3))
+r = run("measure", C, "--rooms"); print("rooms", {k: (v if not isinstance(v, list) else f"{len(v)} items {json.dumps(v[:2], ensure_ascii=False)[:900]}") for k, v in r.items()})
