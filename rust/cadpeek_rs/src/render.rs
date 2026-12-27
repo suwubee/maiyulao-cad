@@ -2116,6 +2116,32 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
     }
 
+    fn gradient_shader(
+        &self,
+        gradient: &crate::rich_ir::GradientFillMeta,
+        alpha: u8,
+    ) -> Option<tiny_skia::Shader<'static>> {
+        let (x0, y0) = self.proj.to_px_f64(gradient.start[0], gradient.start[1]);
+        let (x1, y1) = self.proj.to_px_f64(gradient.end[0], gradient.end[1]);
+        let start = tiny_skia::Point::from_xy(x0 as f32, y0 as f32);
+        let end = tiny_skia::Point::from_xy(x1 as f32, y1 as f32);
+        let stops = gradient
+            .stops
+            .iter()
+            .map(|&(at, color)| {
+                let (r, g, b) = self.lut.resolve_fill_resolved(color);
+                tiny_skia::GradientStop::new(at, SkColor::from_rgba8(r, g, b, alpha))
+            })
+            .collect();
+        let (mode, whole) = (tiny_skia::SpreadMode::Pad, Transform::identity());
+        if gradient.radial {
+            let radius = (x1 - x0).hypot(y1 - y0) as f32;
+            tiny_skia::RadialGradient::new(start, 0.0, start, radius, stops, mode, whole)
+        } else {
+            tiny_skia::LinearGradient::new(start, end, stops, mode, whole)
+        }
+    }
+
     pub(crate) fn fill_contours(
         &mut self,
         contours: &[Vec<[f64; 2]>],
@@ -2129,8 +2155,6 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         let clip_rect = self.proj.clip_rect();
         let mut pb = PathBuilder::new();
         let mut any = false;
-        let (mut gx0, mut gy0, mut gx1, mut gy1) =
-            (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for ring in contours {
             if ring.len() < 3 {
                 continue;
@@ -2146,19 +2170,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             }
             let x0 = clipped[0].0 as f32;
             let y0 = clipped[0].1 as f32;
-            gx0 = gx0.min(x0);
-            gy0 = gy0.min(y0);
-            gx1 = gx1.max(x0);
-            gy1 = gy1.max(y0);
             pb.move_to(x0, y0);
             for &(px, py) in &clipped[1..] {
-                let fx = px as f32;
-                let fy = py as f32;
-                gx0 = gx0.min(fx);
-                gy0 = gy0.min(fy);
-                gx1 = gx1.max(fx);
-                gy1 = gy1.max(fy);
-                pb.line_to(fx, fy);
+                pb.line_to(px as f32, py as f32);
             }
             pb.close();
             any = true;
@@ -2170,40 +2184,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             let mut paint = Paint::default();
             paint.anti_alias = true;
             paint.blend_mode = blend_mode;
-            let mut used_grad = false;
-            if let Some(g) = gradient {
-                if gx0 < gx1 && gy0 < gy1 {
-                    let c0 = self.lut.resolve_fill_resolved(g.color0);
-                    let c1 = self.lut.resolve_fill_resolved(g.color1);
-                    let ang_px = -(g.angle_rad + self.proj.extra_rot_rad());
-                    let cx = (gx0 + gx1) * 0.5;
-                    let cy = (gy0 + gy1) * 0.5;
-                    let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
-                    let dx = (ang_px.cos() as f32) * half;
-                    let dy = (ang_px.sin() as f32) * half;
-                    if let Some(shader) = tiny_skia::LinearGradient::new(
-                        tiny_skia::Point::from_xy(cx - dx, cy - dy),
-                        tiny_skia::Point::from_xy(cx + dx, cy + dy),
-                        vec![
-                            tiny_skia::GradientStop::new(
-                                0.0,
-                                SkColor::from_rgba8(c0.0, c0.1, c0.2, alpha),
-                            ),
-                            tiny_skia::GradientStop::new(
-                                1.0,
-                                SkColor::from_rgba8(c1.0, c1.1, c1.2, alpha),
-                            ),
-                        ],
-                        tiny_skia::SpreadMode::Pad,
-                        Transform::identity(),
-                    ) {
-                        paint.shader = shader;
-                        used_grad = true;
-                    }
-                }
-            }
-            if !used_grad {
-                paint.set_color(SkColor::from_rgba8(red, green, blue, alpha));
+            match gradient.and_then(|g| self.gradient_shader(g, alpha)) {
+                Some(shader) => paint.shader = shader,
+                None => paint.set_color(SkColor::from_rgba8(red, green, blue, alpha)),
             }
             let sk_rule = match rule {
                 RichFillRule::EvenOdd => FillRule::EvenOdd,

@@ -3930,29 +3930,13 @@ impl<'a> RichBuildCtx<'a> {
                         let mut gradient_meta: Option<GradientFillMeta> = None;
                         let fill_style =
                             if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
-                                let gc0 = resolve_entity_color(
-                                    h.gradient_color.colors[0].color,
-                                    &eff_layer_lower,
-                                    &self.layer_states,
-                                    parent_color,
+                                let color_of = |color| {
+                                    resolve_entity_color(color, eff_layer_lower, &self.layer_states, parent_color)
+                                };
+                                let gc0 = color_of(h.gradient_color.colors[0].color);
+                                gradient_meta = GradientFillMeta::of_hatch(
+                                    &h.gradient_color, &loops, |x, y| plane.apply_xy(x, y), color_of,
                                 );
-                                if h.gradient_color.colors.len() >= 2 {
-                                    let gc1 = resolve_entity_color(
-                                        h.gradient_color.colors[h.gradient_color.colors.len() - 1]
-                                            .color,
-                                        &eff_layer_lower,
-                                        &self.layer_states,
-                                        parent_color,
-                                    );
-                                    let w0 = plane.apply_xy(0., 0.);
-                                    let w1 = plane.apply_xy(h.gradient_color.angle.cos(), h.gradient_color.angle.sin());
-                                    let world_ang = (w1.1 - w0.1).atan2(w1.0 - w0.0);
-                                    gradient_meta = Some(GradientFillMeta {
-                                        color0: gc0,
-                                        color1: gc1,
-                                        angle_rad: world_ang,
-                                    });
-                                }
                                 self.styles.intern(StyleEntry {
                                     layer_name: eff_layer.to_owned(),
                                     color: gc0,

@@ -10,8 +10,8 @@ use crate::render::{
     LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
-    RichPrimitive, RichSceneIR, StyleEntry,
+    build_rich_scene_ir_prepared_with_font, ClipRegion, GradientFillMeta, PreparedLayout, RichBuildOptions,
+    RichFillRule, RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::render::{PixelProjector, Viewport as SvgViewport};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
@@ -320,10 +320,11 @@ struct LabelCandidate<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct SvgFillStyle {
+struct SvgFillStyle<'a> {
     rgb: (u8, u8, u8),
     alpha_u8: u8,
     fill_rule: RichFillRule,
+    gradient: Option<&'a GradientFillMeta>,
 }
 
 struct LabelMeasurer<'a> {
@@ -1398,17 +1399,39 @@ impl<'a> SvgEmitter<'a> {
         self.elements_written += 1;
     }
 
+    /// Writes the gradient to `<defs>` and returns the value that a `fill` uses for it.
+    fn define_gradient(&mut self, gradient: &GradientFillMeta) -> String {
+        let id = format!("gradient{}", self.elements_written);
+        let (x1, y1) = self.vp.to_px_f64(gradient.start[0], gradient.start[1]);
+        let (x2, y2) = self.vp.to_px_f64(gradient.end[0], gradient.end[1]);
+        let (tag, place) = if gradient.radial {
+            let radius = fmt_coord((x2 - x1).hypot(y2 - y1));
+            ("radialGradient", format!("cx=\"{}\" cy=\"{}\" r=\"{radius}\"", fmt_coord(x1), fmt_coord(y1)))
+        } else {
+            let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(fmt_coord);
+            ("linearGradient", format!("x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\""))
+        };
+        let _ = write!(self.defs_buf, "  <{tag} id=\"{id}\" gradientUnits=\"userSpaceOnUse\" {place}>");
+        for &(at, color) in &gradient.stops {
+            let hex = fmt_hex(self.lut.resolve_fill_resolved(color));
+            let _ = write!(self.defs_buf, "<stop offset=\"{at}\" stop-color=\"{hex}\"/>");
+        }
+        let _ = writeln!(self.defs_buf, "</{tag}>");
+        format!("url(#{id})")
+    }
+
     fn emit_filled_contours(
         &mut self,
         layer: &str,
         contours: &[Vec<[f64; 2]>],
-        fill: SvgFillStyle,
+        fill: SvgFillStyle<'_>,
         clip_id: Option<u32>,
     ) {
         let SvgFillStyle {
             rgb,
             alpha_u8,
             fill_rule,
+            gradient,
         } = fill;
         let mut d = String::new();
         let mut any = false;
@@ -1457,7 +1480,10 @@ impl<'a> SvgEmitter<'a> {
         if g_max_x < -32.0 || g_min_x > wf + 32.0 || g_max_y < -32.0 || g_min_y > hf + 32.0 {
             return;
         }
-        let hex = fmt_hex(rgb);
+        let paint = match gradient {
+            Some(g) => self.define_gradient(g),
+            None => fmt_hex(rgb),
+        };
         let rule = if fill_rule == RichFillRule::EvenOdd {
             " fill-rule=\"evenodd\""
         } else {
@@ -1470,7 +1496,7 @@ impl<'a> SvgEmitter<'a> {
         };
         let clip_attr = self.clip_attr(clip_id, None);
         let elem = format!(
-            "  <path d=\"{}\" fill=\"{hex}\" stroke=\"none\"{rule}{op_attr}{clip_attr}/>\n",
+            "  <path d=\"{}\" fill=\"{paint}\" stroke=\"none\"{rule}{op_attr}{clip_attr}/>\n",
             d.trim_end()
         );
         self.layer_buf_mut(layer).push_str(&elem);
@@ -1761,8 +1787,7 @@ impl<'a> SvgEmitter<'a> {
                     fill_rule,
                     use_fill_palette,
                     alpha_override,
-                    clip_id,
-                    ..
+                    gradient, clip_id, ..
                 } => {
                     let rgb = if *use_fill_palette {
                         self.lut.resolve_fill_resolved(style.color)
@@ -1774,9 +1799,8 @@ impl<'a> SvgEmitter<'a> {
                         layer,
                         contours,
                         SvgFillStyle {
-                            rgb,
-                            alpha_u8: alpha,
-                            fill_rule: *fill_rule,
+                            rgb, alpha_u8: alpha,
+                            fill_rule: *fill_rule, gradient: gradient.as_deref(),
                         },
                         *clip_id,
                     );
@@ -1788,9 +1812,8 @@ impl<'a> SvgEmitter<'a> {
                         layer,
                         std::slice::from_ref(polygon),
                         SvgFillStyle {
-                            rgb: bg_rgb,
-                            alpha_u8: 255,
-                            fill_rule: RichFillRule::EvenOdd,
+                            rgb: bg_rgb, alpha_u8: 255,
+                            fill_rule: RichFillRule::EvenOdd, gradient: None,
                         },
                         *clip_id,
                     );

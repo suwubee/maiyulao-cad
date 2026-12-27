@@ -18,7 +18,7 @@ use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Cap, Circle, Join, Point, Rect, Shape, Stroke};
 use vello_cpu::peniko::{
     ColorStop, ColorStops, Extend, Fill, Gradient, ImageAlphaType, ImageQuality, ImageSampler,
-    LinearGradientPosition,
+    LinearGradientPosition, RadialGradientPosition,
 };
 use vello_cpu::{
     Image, ImageSource, Level, Pixmap as VelloPixmap, PixmapMut, RasterizerSettings, RenderContext,
@@ -719,8 +719,6 @@ impl<'a> VelloDriver<'a> {
         let proj = emitter.canvas.proj;
         let clip_rect = proj.clip_rect();
         let mut path = BezPath::new();
-        let (mut gx0, mut gy0, mut gx1, mut gy1) =
-            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
 
         for ring in contours {
             if ring.len() < 3 {
@@ -736,10 +734,6 @@ impl<'a> VelloDriver<'a> {
                 continue;
             }
             for (idx, &(px, py)) in clipped.iter().enumerate() {
-                gx0 = gx0.min(px);
-                gy0 = gy0.min(py);
-                gx1 = gx1.max(px);
-                gy1 = gy1.max(py);
                 if idx == 0 {
                     path.move_to(Point::new(px, py));
                 } else {
@@ -753,38 +747,11 @@ impl<'a> VelloDriver<'a> {
         }
 
         let (red, green, blue, alpha) = rgba;
-        let mut used_grad = false;
-        if let Some(g) = gradient {
-            if gx0 < gx1 && gy0 < gy1 {
-                let c0 = emitter.canvas.lut.resolve_fill_resolved(g.color0);
-                let c1 = emitter.canvas.lut.resolve_fill_resolved(g.color1);
-                let ang_px = -(g.angle_rad + proj.extra_rot_rad());
-                let cx = (gx0 + gx1) * 0.5;
-                let cy = (gy0 + gy1) * 0.5;
-                let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
-                let dx = ang_px.cos() * half;
-                let dy = ang_px.sin() * half;
-                let col0 = AlphaColor::<Srgb>::from_rgba8(c0.0, c0.1, c0.2, alpha);
-                let col1 = AlphaColor::<Srgb>::from_rgba8(c1.0, c1.1, c1.2, alpha);
-                let grad = Gradient {
-                    kind: LinearGradientPosition {
-                        start: Point::new(cx - dx, cy - dy),
-                        end: Point::new(cx + dx, cy + dy),
-                    }
-                    .into(),
-                    stops: ColorStops::from(
-                        [ColorStop::from((0.0, col0)), ColorStop::from((1.0, col1))].as_slice(),
-                    ),
-                    extend: Extend::Pad,
-                    ..Default::default()
-                };
-                self.ctx.set_paint(grad);
-                used_grad = true;
-            }
-        }
-        if !used_grad {
-            self.ctx
-                .set_paint(AlphaColor::<Srgb>::from_rgba8(red, green, blue, alpha));
+        match gradient {
+            Some(g) => self.ctx.set_paint(gradient_paint(emitter, g, alpha)),
+            None => self
+                .ctx
+                .set_paint(AlphaColor::<Srgb>::from_rgba8(red, green, blue, alpha)),
         }
         self.ctx.set_fill_rule(to_vello_fill(rule));
         self.ctx.fill_path(&path);
@@ -1050,6 +1017,29 @@ const fn to_vello_fill(rule: RichFillRule) -> Fill {
     match rule {
         RichFillRule::EvenOdd => Fill::EvenOdd,
         RichFillRule::Winding => Fill::NonZero,
+    }
+}
+
+fn gradient_paint(emitter: &RasterEmitter<'_, '_>, gradient: &GradientFillMeta, alpha: u8) -> Gradient {
+    let to_px = |p: [f64; 2]| Point::from(emitter.canvas.proj.to_px_f64(p[0], p[1]));
+    let (start, end) = (to_px(gradient.start), to_px(gradient.end));
+    let stops: Vec<ColorStop> = gradient
+        .stops
+        .iter()
+        .map(|&(at, color)| {
+            let (r, g, b) = emitter.canvas.lut.resolve_fill_resolved(color);
+            ColorStop::from((at, AlphaColor::<Srgb>::from_rgba8(r, g, b, alpha)))
+        })
+        .collect();
+    Gradient {
+        kind: if gradient.radial {
+            RadialGradientPosition::new(start, start.distance(end) as f32).into()
+        } else {
+            LinearGradientPosition { start, end }.into()
+        },
+        stops: ColorStops::from(stops.as_slice()),
+        extend: Extend::Pad,
+        ..Default::default()
     }
 }
 

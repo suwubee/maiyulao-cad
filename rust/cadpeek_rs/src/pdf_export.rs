@@ -17,8 +17,8 @@ use crate::render::{
     LinetypeScaleCtx, MissingGlyphsReport, PaletteLut, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    normalize::{build_for_pdf, PdfPrimitives}, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
-    RichPrimitive, RichSceneIR, StyleEntry,
+    normalize::{build_for_pdf, PdfPrimitives}, ClipRegion, GradientFillMeta, PreparedLayout, RichBuildOptions,
+    RichFillRule, RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
     build_layer_states, collect_layouts, entity_blocks_container, entity_is_visible, layout_entities,
@@ -33,8 +33,8 @@ use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
 use krilla::paint::{
-    Fill, FillRule, LineCap, LineJoin, LinearGradient, Pattern, SpreadMethod, Stop, Stroke,
-    StrokeDash,
+    Fill, FillRule, LineCap, LineJoin, LinearGradient, Pattern, RadialGradient, SpreadMethod, Stop,
+    Stroke, StrokeDash,
 };
 use krilla::surface::Surface;
 use krilla::text::{Font as KrillaFont, TextDirection};
@@ -761,6 +761,43 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         }
     }
 
+    fn fill_gradient(&mut self, path: &krilla::geom::Path, gradient: &GradientFillMeta, alpha: f32, rule: FillRule) {
+        let (x1, y1) = self.vp.world_to_pt_f64(gradient.start[0], gradient.start[1]);
+        let (x2, y2) = self.vp.world_to_pt_f64(gradient.end[0], gradient.end[1]);
+        let radius = (x2 - x1).hypot(y2 - y1) as f32;
+        let (x1, y1, x2, y2) = (x1 as f32, y1 as f32, x2 as f32, y2 as f32);
+        let stops = gradient
+            .stops
+            .iter()
+            .map(|&(at, color)| {
+                let (r, g, b) = self.lut.resolve_fill_resolved(color);
+                Stop {
+                    offset: NormalizedF32::new(at).unwrap_or(NormalizedF32::ZERO),
+                    color: rgb::Color::new(r, g, b).into(),
+                    opacity: NormalizedF32::ONE,
+                }
+            })
+            .collect();
+        let (transform, spread_method, anti_alias) = (Transform::identity(), SpreadMethod::Pad, true);
+        let paint = if gradient.radial {
+            RadialGradient {
+                fx: x1, fy: y1, fr: 0.0, cx: x1, cy: y1, cr: radius,
+                transform, spread_method, stops, anti_alias,
+            }
+            .into()
+        } else {
+            LinearGradient { x1, y1, x2, y2, transform, spread_method, stops, anti_alias }.into()
+        };
+        self.surface.set_stroke(None);
+        self.surface.set_fill(Some(Fill {
+            paint,
+            opacity: NormalizedF32::new(alpha.clamp(0.02, 1.0)).unwrap_or(NormalizedF32::ONE),
+            rule,
+        }));
+        self.surface.draw_path(path);
+        self.drawn += 1;
+    }
+
     fn fill_path(&mut self, path: &krilla::geom::Path, rgb_col: (u8, u8, u8), alpha: f32, rule: FillRule) {
         self.surface.set_stroke(None);
         self.surface.set_fill(Some(Fill {
@@ -1394,8 +1431,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     let clip_rect = self.vp.clip_rect();
                     let mut pb = PathBuilder::new();
                     let mut any = false;
-                    let (mut gx0, mut gy0, mut gx1, mut gy1) =
-                        (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
                     for ring in contours {
                         if ring.len() < 3 {
                             continue;
@@ -1409,12 +1444,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         if clipped.len() < 3 {
                             continue;
                         }
-                        for &(px, py) in clipped.iter() {
-                            gx0 = gx0.min(px as f32);
-                            gy0 = gy0.min(py as f32);
-                            gx1 = gx1.max(px as f32);
-                            gy1 = gy1.max(py as f32);
-                        }
                         self.vp.fill_points(&clipped).add(&mut pb, &clipped);
                         pb.close();
                         any = true;
@@ -1422,53 +1451,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     if any {
                         if let Some(path) = pb.finish() {
                             if let Some(g) = gradient {
-                                if gx0 < gx1 && gy0 < gy1 {
-                                    let c0 = self.lut.resolve_fill_resolved(g.color0);
-                                    let c1 = self.lut.resolve_fill_resolved(g.color1);
-                                    let rot_extra = if self.vp.do_rot {
-                                        self.vp.sin_a.atan2(self.vp.cos_a)
-                                    } else {
-                                        0.0
-                                    };
-                                    let ang_pdf = -(g.angle_rad + rot_extra);
-                                    let cx = (gx0 + gx1) * 0.5;
-                                    let cy = (gy0 + gy1) * 0.5;
-                                    let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
-                                    let dx = (ang_pdf.cos() as f32) * half;
-                                    let dy = (ang_pdf.sin() as f32) * half;
-                                    let grad = LinearGradient {
-                                        x1: cx - dx,
-                                        y1: cy - dy,
-                                        x2: cx + dx,
-                                        y2: cy + dy,
-                                        transform: Transform::identity(),
-                                        spread_method: SpreadMethod::Pad,
-                                        stops: vec![
-                                            Stop {
-                                                offset: NormalizedF32::ZERO,
-                                                color: rgb::Color::new(c0.0, c0.1, c0.2).into(),
-                                                opacity: NormalizedF32::ONE,
-                                            },
-                                            Stop {
-                                                offset: NormalizedF32::ONE,
-                                                color: rgb::Color::new(c1.0, c1.1, c1.2).into(),
-                                                opacity: NormalizedF32::ONE,
-                                            },
-                                        ],
-                                        anti_alias: true,
-                                    };
-                                    self.surface.set_stroke(None);
-                                    self.surface.set_fill(Some(Fill {
-                                        paint: grad.into(),
-                                        opacity: NormalizedF32::new(eff_alpha.clamp(0.02, 1.0))
-                                            .unwrap_or(NormalizedF32::ONE),
-                                        rule: kr,
-                                    }));
-                                    self.surface.draw_path(&path);
-                                    self.drawn += 1;
-                                } else {
-                                    self.fill_path(&path, rgb_col, eff_alpha, kr);
-                                }
+                                self.fill_gradient(&path, g, eff_alpha, kr);
                             } else {
                                 self.fill_path(&path, rgb_col, eff_alpha, kr);
                             }

@@ -12,11 +12,14 @@
 
 pub use cad_shx::builtin_shx;
 pub mod explode_bridge;
+mod gradient;
 pub mod linetype;
 pub mod normalize;
 mod origins;
 pub mod raster_vpclip;
 pub(crate) mod text_layout;
+
+pub use gradient::GradientFillMeta;
 
 use origins::Origins;
 use std::collections::{BTreeMap, HashMap};
@@ -278,15 +281,6 @@ pub struct HatchTilingLine {
     pub origin_world: [f64; 2],
 }
 
-/// Analytical 2-stop linear gradient metadata for CAD Gradient HATCH entities (consumed by
-/// `krilla::paint::LinearGradient` in `pdf_export.rs` to emit native PDF `/ShadingType 2`).
-#[derive(Debug, Clone, Copy)]
-pub struct GradientFillMeta {
-    pub color0: ResolvedColor,
-    pub color1: ResolvedColor,
-    pub angle_rad: f64,
-}
-
 /// Boxed payload for [`RichPrimitive::StrokeSegments`] to keep the enum inline size compact.
 #[derive(Debug, Clone)]
 pub struct StrokeSegmentsData {
@@ -370,7 +364,7 @@ pub enum RichPrimitive {
         use_fill_palette: bool,
         /// Optional explicit alpha (e.g. `Some(36)` for sub-pixel hatch wash). `None` uses `style.alpha`.
         alpha_override: Option<u8>,
-        /// Optional 2-stop gradient metadata for CAD Gradient HATCH (`krilla::paint::LinearGradient`).
+        /// Shape and colors of a gradient HATCH.
         gradient: Option<Box<GradientFillMeta>>,
         style: StyleId,
         clip_id: Option<u32>,
