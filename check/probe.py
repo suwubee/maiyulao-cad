@@ -1,25 +1,30 @@
-"""What surrounds the texts whose stated area audit reports as wrong."""
-import collections, json, subprocess, sys
-EXE = sys.argv[1]; C = "corpus/corpus/permissive/cad-data/canteen.dwg"
-def run(*a):
-    r = subprocess.run([EXE, *a, "--json"], capture_output=True, text=True, errors="replace")
-    try: return json.loads(r.stdout)
-    except ValueError: print("FAILED", a, (r.stdout + r.stderr)[-400:]); return {}
-q = run("query", C, "--text", "m²", "--limit", "60")
-items = q.get("entities") or q.get("hits") or q.get("instances") or []
-print({k: v for k, v in q.items() if not isinstance(v, (list, dict))}); print(len(items)); [print(json.dumps(i, ensure_ascii=False)[:600]) for i in items[:4]]
-m = run("measure", C, "--loops", "--limit", "0"); rows = m.get("loops") or m.get("rows") or m.get("closed_loops") or []
-print("loop keys", list(m)[:40], len(rows)); print(json.dumps(rows[:1], ensure_ascii=False)[:900])
-kinds = collections.Counter()
-for i in items:
-    x0, y0, x1, y1 = i["bbox"]; cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    around = sorted((r for r in rows if r["bbox"][0] <= cx <= r["bbox"][2] and r["bbox"][1] <= cy <= r["bbox"][3]), key=lambda r: r["area"])
-    kinds[len(around)] += 1
-    print(i.get("text"), "h", i.get("height"), "layer", i.get("layer"), i.get("block_path"), i.get("insert_handle_path"), [round(v) for v in i["bbox"]])
-    for r in around[:4]: print("     ", round(r["area"] / 1e6, 3), r["source"], r["layer"], r.get("source_layers"), [round(v) for v in r["bbox"]], [t[:14] for t in r.get("contained_texts", [])[:5]], {k: str(v)[:140] for k, v in r.items() if k in ("handle", "handles", "origins", "measurement", "block_path", "insert_handle_path")})
-print(kinds)
-near = items[0]["bbox"] if items else [0, 0, 0, 0]
-box = ",".join(str(v) for v in (near[0] - 1500, near[1] - 1500, near[2] + 1500, near[3] + 1500))
-b = run("query", C, "--bbox=" + box, "--limit", "40")
-for e in (b.get("entities") or b.get("hits") or b.get("instances") or []): print("  near", e["etype"], e["layer"], e.get("block_path"), e.get("insert_handle_path"), [round(v) for v in e["bbox"]], e.get("text"), e.get("closed"), round((e.get("area") or 0) / 1e6, 3))
-r = run("measure", C, "--rooms"); print("rooms", {k: (v if not isinstance(v, list) else f"{len(v)} items {json.dumps(v[:2], ensure_ascii=False)[:900]}") for k, v in r.items()})
+"""Trim and extend on an existing file, and options that a drawing does not know."""
+import json, os, subprocess, sys
+EXE = os.path.abspath(sys.argv[1]); os.makedirs("ws", exist_ok=True)
+def js(title, code):
+    r = subprocess.run([EXE, "eval", "--workspace", "ws", "--code", code, "--json"], capture_output=True, text=True, errors="replace")
+    out = r.stdout or r.stderr
+    try:
+        d = json.loads(out); d = d.get("error") or d.get("returned") or d.get("result") or d
+    except ValueError: d = out
+    print(f"{title}: rc{r.returncode}", (json.dumps(d, ensure_ascii=False) if not isinstance(d, str) else d)[:700], flush=True)
+js("base", """const d = new cad.Drawing({units:"mm"}); d.layer("A",{color:1}); d.line(0,0,100,0,{layer:"A",id:"long"}); d.line(60,-50,60,50,{layer:"A",id:"cut"}); d.line(0,20,40,20,{layer:"A",id:"short"}); return d.save("base.dxf");""")
+js("base dwg", """const d = new cad.Drawing({units:"mm"}); d.layer("A",{color:1}); d.line(0,0,100,0,{layer:"A",id:"long"}); d.line(60,-50,60,50,{layer:"A",id:"cut"}); d.line(0,20,40,20,{layer:"A",id:"short"}); return d.save("base.dwg");""")
+PICK = """const doc = cad.open("base.%s"); const es = doc.rawEntities ? doc.rawEntities({type:"LINE", lineage:true}) : []; const all = Array.isArray(es) ? es : (es.entities || []);
+const f = (x) => all.find(x); const len = e => JSON.stringify(e);
+const q = cad.query("base.%s", {type:"LINE"}); const qs = q.entities || q.hits || q.instances || [];
+const at = (e, x0, y0, x1, y1) => e.bbox && Math.abs(e.bbox[0]-x0)<1 && Math.abs(e.bbox[1]-y0)<1 && Math.abs(e.bbox[2]-x1)<1 && Math.abs(e.bbox[3]-y1)<1;
+const Q = [qs.find(e => at(e,0,0,100,0)), qs.find(e => at(e,60,-50,60,50)), qs.find(e => at(e,0,20,40,20))];
+const H = Q.map(e => e && (e.handle_hex || e.handle)); const R = H.map(h => all.find(e => (e.handle_hex || e.handle) === h)); const L = R.map(e => e && e.lineage && e.lineage.id);
+"""
+js("shapes", PICK % ("dxf", "dxf") + "return {q: Q[0], raw: R[0], H, L};")
+for ext in ("dxf", "dwg"):
+    for kind in ("H", "Q", "R", "L"):
+        js(f"{ext} trim by {kind}", PICK % (ext, ext) + f"""return doc.beginEdit().trim({kind}[0], [{kind}[1]], [80,0]).commit("t.{ext}");""")
+        js(f"{ext} extend by {kind}", PICK % (ext, ext) + f"""return doc.beginEdit().extend({kind}[2], {kind}[1], {{end:"end"}}).commit("e.{ext}");""")
+    js(f"{ext} fillet by L", PICK % (ext, ext) + f"""return doc.beginEdit().fillet(L[0], L[1], 5, {{picks:[[10,0],[60,40]]}}).commit("f.{ext}");""")
+    js(f"{ext} offset by L", PICK % (ext, ext) + f"""return doc.beginEdit().offset(L[0], 5, [50,5]).commit("o.{ext}");""")
+print("## options that nothing reads")
+for o in ('{transparency:50}', '{true_color:"#FF8800"}', '{rgb:[255,136,0]}', '{color:"#FF8800"}', '{color:"ByLayer"}', '{linetype_scale:3}', '{colour:3}', '{width:2}', '{linewieght:0.5}'):
+    js("line " + o, f"""const d = new cad.Drawing({{units:"mm"}}); d.line(0,0,100,0,{o}); return d.save("u.dxf");""")
+js("layer rgb", """const d = new cad.Drawing({units:"mm"}); d.layer("A",{rgb:[1,2,3], transparency:50}); d.line(0,0,100,0,{layer:"A"}); return d.save("u.dxf");""")
