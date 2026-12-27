@@ -1,0 +1,43 @@
+name: Speed of dense drawings
+on:
+  push:
+    branches: ["check/measure-speed"]
+permissions:
+  contents: read
+jobs:
+  releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Time the published builds
+        run: |
+          mkdir -p exe draw
+          for v in 12.0.0 13.0.0 13.1.0; do
+            mkdir -p "exe/$v"
+            curl -sSfL "https://github.com/daugf2527/maiyulao-cad/releases/download/v$v/maiyulao-cad-v$v-linux-x86_64.tar.gz" | tar xz -C "exe/$v" || echo "no $v"
+          done
+          curl -sSfL -o draw/Switches.dwg "https://raw.githubusercontent.com/daugf2527/cad-benchmark-corpus/main/corpus/permissive/autocad-library/Switches.dwg"
+          cp tests/fixtures/public_dwgs/canteen.dwg tests/fixtures/public_dwgs/xref_office/new-office-layout-with-xref.dwg draw/
+          echo "=== start"; python3 -u check/times.py; echo "=== end"
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      RUSTFLAGS: --cap-lints=warn -C force-frame-pointers=yes
+      CARGO_PROFILE_CI_STRIP: none
+      CARGO_PROFILE_CI_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Build
+        run: |
+          (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3)
+          cp "$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)" ./mc
+          sudo apt-get update -qq; sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" >/dev/null 2>&1 || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          mkdir -p draw; cp tests/fixtures/public_dwgs/canteen.dwg draw/
+          curl -sSfL -o draw/Switches.dwg "https://raw.githubusercontent.com/daugf2527/cad-benchmark-corpus/main/corpus/permissive/autocad-library/Switches.dwg"
+      - name: Profile
+        run: |
+          echo "=== start"; python3 -u check/profile.py; echo "=== end"
