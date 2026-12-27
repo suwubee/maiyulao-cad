@@ -13,7 +13,7 @@ jobs:
       - name: Time the published builds
         run: |
           mkdir -p exe draw
-          for v in 12.0.0 13.0.0 13.1.0; do
+          for v in 11.7.0 12.0.0 12.1.0 12.2.0 12.3.0 12.4.0 12.5.0 13.0.0 13.1.0; do
             mkdir -p "exe/$v"
             curl -sSfL "https://github.com/daugf2527/maiyulao-cad/releases/download/v$v/maiyulao-cad-v$v-linux-x86_64.tar.gz" | tar xz -C "exe/$v" || echo "no $v"
           done
