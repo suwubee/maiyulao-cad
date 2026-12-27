@@ -1,0 +1,25 @@
+name: All tests of the gradient change
+on:
+  push:
+    branches: ["check/gradient-export"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@nextest
+      - name: Tests
+        run: |
+          echo "=== start"
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 2>&1 | tail -15
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli > a.txt 2>&1 || true
+          cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
+          grep -hE "^error|^warning: unused|panicked|Summary|FAIL|gradient" -A6 a.txt b.txt | grep -vE "^--$" | cut -c1-260 | tail -170
+          echo "=== end"
