@@ -1,0 +1,18 @@
+name: Findings of a survey
+on:
+  push:
+    branches: ["check/issue-741"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Probe
+        run: |
+          mkdir -p exe out
+          curl -sSfL https://github.com/daugf2527/maiyulao-cad/releases/download/v13.1.0/maiyulao-cad-v13.1.0-linux-x86_64.tar.gz | tar xz -C exe
+          git clone -q --depth 1 https://github.com/daugf2527/cad-benchmark-corpus corpus
+          echo "=== start"; python3 -u check/probe.py "$(find exe -name maiyulao-cad -type f | head -1)" 2>&1; echo "=== end"
