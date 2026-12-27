@@ -1,4 +1,4 @@
-"""Colours that a gradient hatch keeps in PNG, SVG and PDF."""
+"""The color of one place in a whole and in a cropped picture."""
 import json, os, re, struct, subprocess, sys, zlib
 EXE = os.path.abspath(sys.argv[1]); os.makedirs("ws", exist_ok=True)
 def run(*a):
@@ -32,25 +32,22 @@ def pixels(path):
         return tuple(r[x*ch:x*ch+min(ch, 3)]) if ch >= 3 else (r[x*ch],) * 3
     return w, h, at
 print(run("--version")[1].strip())
-RGB = '[{pos:0,rgb:[255,0,0]},{pos:0.5,rgb:[0,255,0]},{pos:1,rgb:[0,0,255]}]'
-TWO = '[{pos:0,rgb:[255,0,0]},{pos:1,rgb:[0,0,255]}]'
-for name, colors, tag in (("LINEAR", RGB, "lin3"), ("LINEAR", TWO, "lin2"), ("SPHERICAL", RGB, "sph3"), ("SPHERICAL", TWO, "sph2"), ("CYLINDER", TWO, "cyl2")):
-    code = f"""const d = new cad.Drawing({{units:"mm"}}); d.hatch([[0,0],[100,0],[100,100],[0,100]], {{gradient:{{name:"{name}",angle_deg:0,colors:{colors}}}}}); return d.save("{tag}.dxf");"""
-    rc, out = run("eval", "--workspace", "ws", "--code", code, "--json")
-    print("==", tag, "create rc", rc, "" if rc == 0 else out[:400], flush=True)
-    if rc: continue
-    dxf = open(f"ws/{tag}.dxf", encoding="utf-8", errors="replace").read().split("\n")
-    print("  dxf 421:", [int(dxf[i+1]) for i in range(0, len(dxf)-1, 2) if dxf[i].strip() == "421"], "name", [dxf[i+1].strip() for i in range(0, len(dxf)-1, 2) if dxf[i].strip() == "470"])
-    for ext in ("png", "svg", "pdf"):
-        rc, out = run("render", f"ws/{tag}.dxf", "-o", f"ws/{tag}.{ext}")
-        if rc: print("  ", ext, "rc", rc, out[:300]); continue
-        if ext == "png":
-            w, h, at = pixels(f"ws/{tag}.png"); print("   png", w, h, "middle row", [at(int(w*f), h//2) for f in (.1, .2, .3, .4, .5, .6, .7, .8, .9)]); print("       middle column", [at(w//2, int(h*f)) for f in (.1, .3, .5, .7, .9)])
-        elif ext == "svg":
-            s = open(f"ws/{tag}.svg", encoding="utf-8").read(); print("   svg gradients", s.count("Gradient"), "fills", sorted(set(re.findall(r'fill="(#[0-9a-fA-F]+)"', s))))
-        else:
-            b = open(f"ws/{tag}.pdf", "rb").read(); body = b
-            for m in re.finditer(rb"stream\r?\n(.*?)endstream", b, re.S):
-                try: body += zlib.decompress(m.group(1))
-                except zlib.error: pass
-            print("   pdf shading types", re.findall(rb"/ShadingType (\d)", body), "colours", re.findall(rb"/C[01] ?\[([^\]]*)\]", body)[:8])
+code = """const d = new cad.Drawing({units:"mm"}); d.hatch([[0,0],[100,0],[100,100],[0,100]], {gradient:{name:"LINEAR",angle_deg:0,colors:[{pos:0,rgb:[255,0,0]},{pos:1,rgb:[0,0,255]}]}}); return d.save("g.dxf");"""
+print(run("eval", "--workspace", "ws", "--code", code, "--json")[0])
+def fill(path):
+    w, h, at = pixels(path); y = h // 2
+    xs = [x for x in range(w) if at(x, y) != (255, 255, 255)]
+    return w, h, at, xs[0], xs[-1], y
+for tag, extra in (("whole", []), ("left", ["--bbox=0,0,50,100"]), ("quarter", ["--bbox=0,0,25,25"]), ("middle", ["--bbox=40,40,60,60"])):
+    rc, out = run("render", "ws/g.dxf", "-o", f"ws/{tag}.png", *extra)
+    if rc: print(tag, rc, out[:300]); continue
+    w, h, at, a, b, y = fill(f"ws/{tag}.png")
+    print(tag, w, h, "filled", a, b, "colors", [at(a + (b - a) * k // 4, y) for k in range(5)], flush=True)
+rc, out = run("render", "ws/g.dxf", "-o", "ws/tiles", "--tiles", "--min-zoom", "1", "--max-zoom", "1", "--json"); print("tiles", rc, out[:200] if rc else "")
+for d, _, files in sorted(os.walk("ws/tiles")):
+    for f in sorted(files):
+        if f.endswith(".png"):
+            path = os.path.join(d, f)
+            try: w, h, at, a, b, y = fill(path)
+            except IndexError: print(path, "empty"); continue
+            print(path, w, h, "filled", a, b, "left", at(a, y), "right", at(b, y))
