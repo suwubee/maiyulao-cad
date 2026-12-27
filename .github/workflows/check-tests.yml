@@ -1,0 +1,33 @@
+name: Tests of saving R14 drawings
+on:
+  push:
+    branches: ["check/r14-save-as-dxf"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@nextest
+      - name: Tests
+        run: |
+          echo "=== start"
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 2>&1 | tail -8
+          cd rust/cadpeek_rs
+          git checkout -q HEAD~2 -- src
+          echo "--- new tests on the old code"
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli --test cli_save_r14_as_dxf > old.txt 2>&1 || true
+          grep -hE "^error|panicked|Summary|FAIL|PASS|left:|right:" -A2 old.txt | cut -c1-220 | tail -40
+          git checkout -q HEAD -- src
+          echo "--- everything with the fix"
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli > a.txt 2>&1 || true
+          cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
+          grep -hE "^error|^warning: unused|panicked|Summary|FAIL|r14" -A6 a.txt b.txt | grep -vE "^--$" | cut -c1-240 | tail -120
+          echo "=== end"
