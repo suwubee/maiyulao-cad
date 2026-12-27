@@ -1,30 +1,56 @@
-"""Trim and extend on an existing file, and options that a drawing does not know."""
-import json, os, subprocess, sys
+"""Colours that a gradient hatch keeps in PNG, SVG and PDF."""
+import json, os, re, struct, subprocess, sys, zlib
 EXE = os.path.abspath(sys.argv[1]); os.makedirs("ws", exist_ok=True)
-def js(title, code):
-    r = subprocess.run([EXE, "eval", "--workspace", "ws", "--code", code, "--json"], capture_output=True, text=True, errors="replace")
-    out = r.stdout or r.stderr
-    try:
-        d = json.loads(out); d = d.get("error") or d.get("returned") or d.get("result") or d
-    except ValueError: d = out
-    print(f"{title}: rc{r.returncode}", (json.dumps(d, ensure_ascii=False) if not isinstance(d, str) else d)[:700], flush=True)
-js("base", """const d = new cad.Drawing({units:"mm"}); d.layer("A",{color:1}); d.line(0,0,100,0,{layer:"A",id:"long"}); d.line(60,-50,60,50,{layer:"A",id:"cut"}); d.line(0,20,40,20,{layer:"A",id:"short"}); return d.save("base.dxf");""")
-js("base dwg", """const d = new cad.Drawing({units:"mm"}); d.layer("A",{color:1}); d.line(0,0,100,0,{layer:"A",id:"long"}); d.line(60,-50,60,50,{layer:"A",id:"cut"}); d.line(0,20,40,20,{layer:"A",id:"short"}); return d.save("base.dwg");""")
-PICK = """const doc = cad.open("base.%s"); const es = doc.rawEntities ? doc.rawEntities({type:"LINE", lineage:true}) : []; const all = Array.isArray(es) ? es : (es.entities || []);
-const f = (x) => all.find(x); const len = e => JSON.stringify(e);
-const q = cad.query("base.%s", {type:"LINE"}); const qs = q.entities || q.hits || q.instances || [];
-const at = (e, x0, y0, x1, y1) => e.bbox && Math.abs(e.bbox[0]-x0)<1 && Math.abs(e.bbox[1]-y0)<1 && Math.abs(e.bbox[2]-x1)<1 && Math.abs(e.bbox[3]-y1)<1;
-const Q = [qs.find(e => at(e,0,0,100,0)), qs.find(e => at(e,60,-50,60,50)), qs.find(e => at(e,0,20,40,20))];
-const H = Q.map(e => e && (e.handle_hex || e.handle)); const R = H.map(h => all.find(e => (e.handle_hex || e.handle) === h)); const L = R.map(e => e && e.lineage && e.lineage.id);
-"""
-js("shapes", PICK % ("dxf", "dxf") + "return {q: Q[0], raw: R[0], H, L};")
-for ext in ("dxf", "dwg"):
-    for kind in ("H", "Q", "R", "L"):
-        js(f"{ext} trim by {kind}", PICK % (ext, ext) + f"""return doc.beginEdit().trim({kind}[0], [{kind}[1]], [80,0]).commit("t.{ext}");""")
-        js(f"{ext} extend by {kind}", PICK % (ext, ext) + f"""return doc.beginEdit().extend({kind}[2], {kind}[1], {{end:"end"}}).commit("e.{ext}");""")
-    js(f"{ext} fillet by L", PICK % (ext, ext) + f"""return doc.beginEdit().fillet(L[0], L[1], 5, {{picks:[[10,0],[60,40]]}}).commit("f.{ext}");""")
-    js(f"{ext} offset by L", PICK % (ext, ext) + f"""return doc.beginEdit().offset(L[0], 5, [50,5]).commit("o.{ext}");""")
-print("## options that nothing reads")
-for o in ('{transparency:50}', '{true_color:"#FF8800"}', '{rgb:[255,136,0]}', '{color:"#FF8800"}', '{color:"ByLayer"}', '{linetype_scale:3}', '{colour:3}', '{width:2}', '{linewieght:0.5}'):
-    js("line " + o, f"""const d = new cad.Drawing({{units:"mm"}}); d.line(0,0,100,0,{o}); return d.save("u.dxf");""")
-js("layer rgb", """const d = new cad.Drawing({units:"mm"}); d.layer("A",{rgb:[1,2,3], transparency:50}); d.line(0,0,100,0,{layer:"A"}); return d.save("u.dxf");""")
+def run(*a):
+    r = subprocess.run([EXE, *a], capture_output=True, text=True, errors="replace")
+    return r.returncode, (r.stdout or r.stderr)
+def pixels(path):
+    b = open(path, "rb").read(); i = 8; data = b""; pal = None
+    while i < len(b):
+        n, t = struct.unpack(">I4s", b[i:i+8]); d = b[i+8:i+8+n]; i += 12 + n
+        if t == b"IHDR": w, h, depth, kind, _, _, lace = struct.unpack(">IIBBBBB", d)
+        elif t == b"PLTE": pal = d
+        elif t == b"IDAT": data += d
+    ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[kind]; assert lace == 0, "interlaced"
+    raw = zlib.decompress(data); line = (w * ch * depth + 7) // 8; bpp = max(1, ch * depth // 8); prev = bytearray(line); rows = []; p = 0
+    for _ in range(h):
+        f = raw[p]; cur = bytearray(raw[p+1:p+1+line]); p += 1 + line
+        for x in range(line):
+            a = cur[x-bpp] if x >= bpp else 0; u = prev[x]; c = prev[x-bpp] if x >= bpp else 0
+            if f == 1: cur[x] = (cur[x] + a) & 255
+            elif f == 2: cur[x] = (cur[x] + u) & 255
+            elif f == 3: cur[x] = (cur[x] + (a + u) // 2) & 255
+            elif f == 4:
+                q = a + u - c; da, du, dc = abs(q-a), abs(q-u), abs(q-c)
+                cur[x] = (cur[x] + (a if da <= du and da <= dc else u if du <= dc else c)) & 255
+        rows.append(bytes(cur)); prev = cur
+    def at(x, y):
+        r = rows[y]
+        if kind == 3:
+            k = r[x] if depth == 8 else (r[x * depth // 8] >> (8 - depth - (x * depth) % 8)) & ((1 << depth) - 1)
+            return tuple(pal[3*k:3*k+3])
+        return tuple(r[x*ch:x*ch+min(ch, 3)]) if ch >= 3 else (r[x*ch],) * 3
+    return w, h, at
+print(run("--version")[1].strip())
+RGB = '[{pos:0,rgb:[255,0,0]},{pos:0.5,rgb:[0,255,0]},{pos:1,rgb:[0,0,255]}]'
+TWO = '[{pos:0,rgb:[255,0,0]},{pos:1,rgb:[0,0,255]}]'
+for name, colors, tag in (("LINEAR", RGB, "lin3"), ("LINEAR", TWO, "lin2"), ("SPHERICAL", RGB, "sph3"), ("SPHERICAL", TWO, "sph2"), ("CYLINDER", TWO, "cyl2")):
+    code = f"""const d = new cad.Drawing({{units:"mm"}}); d.hatch([[0,0],[100,0],[100,100],[0,100]], {{gradient:{{name:"{name}",angle_deg:0,colors:{colors}}}}}); return d.save("{tag}.dxf");"""
+    rc, out = run("eval", "--workspace", "ws", "--code", code, "--json")
+    print("==", tag, "create rc", rc, "" if rc == 0 else out[:400], flush=True)
+    if rc: continue
+    dxf = open(f"ws/{tag}.dxf", encoding="utf-8", errors="replace").read().split("\n")
+    print("  dxf 421:", [int(dxf[i+1]) for i in range(0, len(dxf)-1, 2) if dxf[i].strip() == "421"], "name", [dxf[i+1].strip() for i in range(0, len(dxf)-1, 2) if dxf[i].strip() == "470"])
+    for ext in ("png", "svg", "pdf"):
+        rc, out = run("render", f"ws/{tag}.dxf", "-o", f"ws/{tag}.{ext}")
+        if rc: print("  ", ext, "rc", rc, out[:300]); continue
+        if ext == "png":
+            w, h, at = pixels(f"ws/{tag}.png"); print("   png", w, h, "middle row", [at(int(w*f), h//2) for f in (.1, .2, .3, .4, .5, .6, .7, .8, .9)]); print("       middle column", [at(w//2, int(h*f)) for f in (.1, .3, .5, .7, .9)])
+        elif ext == "svg":
+            s = open(f"ws/{tag}.svg", encoding="utf-8").read(); print("   svg gradients", s.count("Gradient"), "fills", sorted(set(re.findall(r'fill="(#[0-9a-fA-F]+)"', s))))
+        else:
+            b = open(f"ws/{tag}.pdf", "rb").read(); body = b
+            for m in re.finditer(rb"stream\r?\n(.*?)endstream", b, re.S):
+                try: body += zlib.decompress(m.group(1))
+                except zlib.error: pass
+            print("   pdf shading types", re.findall(rb"/ShadingType (\d)", body), "colours", re.findall(rb"/C[01] ?\[([^\]]*)\]", body)[:8])
