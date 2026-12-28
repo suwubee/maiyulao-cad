@@ -1,4 +1,4 @@
-name: What an edit changes in sample_AC1027
+name: What the DXF export adds to sample_AC1027
 on:
   push:
     branches: ["check/edit-1027"]
@@ -7,20 +7,10 @@ permissions:
 jobs:
   look:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      RUSTFLAGS: --cap-lints=warn
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - run: |
-          build() { (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | grep -E "^error|Finished" -A8 | tail -20); }
-          build; cp "$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)" /tmp/old
-          git fetch -q https://github.com/daugf2527/maiyulao-cad pull/824/head && git checkout -q FETCH_HEAD -- rust && build; cp "$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)" /tmp/new824
-          W=$(mktemp -d); mkdir "$W/.git"; U=https://raw.githubusercontent.com/DomCR/ACadSharp/master/samples/sample_AC1027
-          curl -sfL -o "$W/in.dwg" "$U.dwg"; curl -sfL -o "$W/base.dxf" "${U}_ascii.dxf"
-          (git clone -q --depth 1 --branch 0.13.3 https://github.com/LibreDWG/libredwg /tmp/libre && cd /tmp/libre && sh ./autogen.sh && ./configure --disable-bindings --disable-shared --disable-werror && make -j4 -C src && make -j4 -C programs dwgread) > libre.txt 2>&1 || tail -15 libre.txt
-          echo "=== start"; python3 check/run.py /tmp/old "$W" 1 2>&1
-          for n in in move block; do timeout 300 /tmp/libre/programs/dwgread -O JSON -o "$W/$n.json.libre" "$W/$n.dwg" > /dev/null 2>&1; done
-          python3 check/libre.py "$W" 2>&1 | cut -c1-900
-          echo "=== with pull request 824"; python3 check/run.py /tmp/new824 "$W" 2 2>&1 | tail -1; echo "=== end"
+      - name: Look
+        run: |
+          curl -sfL -o base.dxf https://raw.githubusercontent.com/DomCR/ACadSharp/master/samples/sample_AC1027_ascii.dxf
+          echo "=== start"; python3 check/made.py base.dxf 2>&1 | cut -c1-2500; echo "=== end"
