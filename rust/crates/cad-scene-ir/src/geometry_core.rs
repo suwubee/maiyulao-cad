@@ -2810,19 +2810,28 @@ pub struct BBoxDict {
 }
 
 impl BBoxDict {
+    /// Rounds a box for the output. It gets larger, never smaller, because it is passed back as
+    /// `--bbox` and must still hold all of the geometry. The shorter side sets the number of
+    /// decimals, so a long and thin drawing keeps its height.
     pub fn from_bounds(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
-        let span = (xmax - xmin).abs().max((ymax - ymin).abs());
-        let dec = (3.0 - span.max(1e-9).log10().floor()).clamp(2.0, 6.0) as i32;
+        let (width, height) = ((xmax - xmin).abs(), (ymax - ymin).abs());
+        let largest = [xmin, ymin, xmax, ymax].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        // What the arithmetic on coordinates of this size leaves behind: 6000.000000000001 is 6000.
+        let noise = largest * 64.0 * f64::EPSILON;
+        let short = width.min(height);
+        let side = if short > noise { short } else { width.max(height) };
+        // An f64 has about 15 digits, the ones before the point included.
+        let digits_left = 14.0 - largest.max(1.0).log10().floor();
+        let dec = (3.0 - side.max(1e-9).log10().floor()).min(digits_left).clamp(2.0, 9.0) as i32;
         let factor = 10_f64.powi(dec);
-        let r = |v: f64| (v * factor).round() / factor;
-        Self {
-            xmin: r(xmin),
-            ymin: r(ymin),
-            xmax: r(xmax),
-            ymax: r(ymax),
-            width: r(xmax - xmin),
-            height: r(ymax - ymin),
-        }
+        let nearest = |v: f64| (v * factor).round() / factor;
+        let outward = |v: f64, round: fn(f64) -> f64| {
+            let near = nearest(v);
+            if (near - v).abs() <= noise { near } else { round(v * factor) / factor }
+        };
+        let (xmin, ymin) = (outward(xmin, f64::floor), outward(ymin, f64::floor));
+        let (xmax, ymax) = (outward(xmax, f64::ceil), outward(ymax, f64::ceil));
+        Self { xmin, ymin, xmax, ymax, width: nearest(xmax - xmin), height: nearest(ymax - ymin) }
     }
 }
 
@@ -3200,5 +3209,37 @@ mod leaf_bbox_tests {
             resolve_active_layout_with_reason(&dwg_doc, "Page 1", &HashMap::new()).is_err(),
             "ordinary drawing without Page 2 must not silently alias Page 1"
         );
+    }
+
+    #[test]
+    fn a_rounded_box_holds_what_it_was_made_from() {
+        let round = |b: [f64; 4]| round_bbox4_like_inspect(b);
+        // Thin in one direction or in the other, near the origin and far from it.
+        assert_eq!(round([-100.0, -0.001, 100.0, 0.001]), [-100.0, -0.001, 100.0, 0.001]);
+        assert_eq!(round([-0.001, -100.0, 0.001, 100.0]), [-0.001, -100.0, 0.001, 100.0]);
+        assert_eq!(round([5e5, 2e5, 500_200.0, 200_000.002]), [5e5, 2e5, 500_200.0, 200_000.002]);
+        // Off the grid, each side moves away from the middle.
+        assert_eq!(round([-33.33333, 10.12345, 250.00001, 420.98765]), [-33.34, 10.12, 250.01, 420.99]);
+        let bb = BBoxDict::from_bounds(-33.33333, 10.12345, 250.00001, 420.98765);
+        assert_eq!((bb.width, bb.height), (283.35, 410.87));
+        // On the grid but for the last digits, and flat boxes, stay as they are.
+        assert_eq!(round([0.1 + 0.2, 0.0, 840.0000000000001, 594.0]), [0.3, 0.0, 840.0, 594.0]);
+        assert_eq!(round([1.0, 7.0, 500.0, 7.0 + 1e-14]), [1.0, 7.0, 500.0, 7.0]);
+
+        let mut value = 0.5_f64;
+        let mut next = |scale: f64| {
+            value = (value * 997.0 + 0.123_456_789).fract();
+            (value - 0.5) * scale
+        };
+        for i in 0..2000 {
+            let (far, w, h) = ([1.0, 1e3, 1e6][i % 3], next(1e3).abs(), next([1e-3, 1.0, 1e4][i / 3 % 3]).abs());
+            let (x, y) = (next(far), next(far));
+            let raw = [x, y, x + w, y + h];
+            let out = round(raw);
+            let noise = 1e-13 * raw.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            assert!(out[0] <= raw[0] + noise && out[1] <= raw[1] + noise, "{raw:?} {out:?}");
+            assert!(out[2] >= raw[2] - noise && out[3] >= raw[3] - noise, "{raw:?} {out:?}");
+            assert!(out.iter().zip(raw).all(|(o, r)| (o - r).abs() <= 0.01 + noise), "{raw:?} {out:?}");
+        }
     }
 }

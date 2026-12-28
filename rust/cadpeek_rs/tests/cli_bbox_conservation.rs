@@ -582,3 +582,44 @@ fn region_row_keeps_its_body_placement() {
     let expected = [21.772069826395153, -223.79081030579778, 28.199438729025417, -217.0092253777116];
     assert_bbox_close("REGION D69", union.unwrap(), expected, 1e-9 * span(expected));
 }
+
+/// The box that a command reports still holds the whole drawing when it is passed back (#889).
+#[test]
+fn a_reported_box_measures_the_whole_drawing() {
+    let tmp = hermetic_tempdir();
+    for (name, draw) in [
+        ("wide", "d.ellipse([0,0],100,0.001)"),
+        ("tall", "d.ellipse([0,0],0.001,100)"),
+        ("far", "d.ellipse([500000.123,200000.456],100,0.001)"),
+        ("strip", "d.polyline([[1000.12345,7.1],[1300.98765,7.1],[1300.98765,7.10123],[1000.12345,7.10123]],{closed:true})"),
+        ("circle", "d.circle(12.34567,-7.65432,33.33333)"),
+    ] {
+        let file = tmp.path().join(format!("{name}.dwg"));
+        let code = format!("const d=new cad.Drawing({{units:'mm'}});{draw};d.save('{name}.dwg');d.close();return true");
+        run_json(&["eval", "--workspace", path_str(tmp.path()), "--code", &code, "--json"]);
+        let q = run_json(&["query", path_str(&file), "--json"]);
+        let drawn = bbox4(&q["entities"][0]["bbox"]);
+        let of = |args: &[&str]| {
+            let m = run_json(&[&["measure", path_str(&file), "--json"], args].concat());
+            ["total_linear_length", "total_net_area"]
+                .map(|k| m[k].as_f64().unwrap_or_else(|| panic!("{name}: {k} missing: {m}")))
+        };
+        let whole = of(&[]);
+        let inspect = inspect_bbox4(&run_json(&["inspect", path_str(&file), "--json"]));
+        let mut boxes = vec![("inspect", inspect)];
+        for ext in ["png", "svg", "pdf"] {
+            let out = tmp.path().join(format!("{name}.{ext}"));
+            let r = run_json(&["render", path_str(&file), "--layout", "Model", "-o", path_str(&out), "--json"]);
+            boxes.push((ext, bbox4(if ext == "pdf" { &r["pages"][0]["bbox"] } else { &r["bbox"] })));
+        }
+        for (from, b) in boxes {
+            let eps = 1e-9;
+            let holds = b[0] <= drawn[0] + eps && b[1] <= drawn[1] + eps && b[2] >= drawn[2] - eps && b[3] >= drawn[3] - eps;
+            assert!(holds, "{name}, {from}: {b:?} does not hold {drawn:?}");
+            let part = of(&[&format!("--bbox={},{},{},{}", b[0], b[1], b[2], b[3])]);
+            for (part, whole) in part.iter().zip(whole) {
+                assert!((part - whole).abs() <= 1e-6 * whole, "{name}, {from}: {part} of {whole}");
+            }
+        }
+    }
+}
