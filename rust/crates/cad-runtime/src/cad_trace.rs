@@ -15,6 +15,9 @@
 //! Request-scoped records also carry a trace ID and a sequence in append order.
 //! `trace.begin`, `trace.step`, `trace.entity` and `trace.end` are replayable,
 //! bypass diagnostic sampling and never copy the legacy trajectory's arguments.
+//! A request records the first 256 entity events of each stage and counts the others in
+//! `trace.end`; `MAIYULAO_TRACE_COMPLETE=1` records them all, for an audit that holds the trace
+//! against the drawing.
 
 pub use cad_kernel::request_ctx::{
     add_identity_elapsed, child_read_scope, count_identity, enter_identity_stats,
@@ -314,12 +317,23 @@ fn request_flow() -> Option<Arc<Mutex<FlowTracker>>> {
     identity_stats_scope().and_then(|stats| flow_for_stats(&stats))
 }
 
+fn entity_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if crate::runtime_config::RuntimeConfig::from_env().trace_complete {
+            u64::MAX
+        } else {
+            MAX_TRACE_ENTITY_PER_STAGE
+        }
+    })
+}
+
 fn allow_or_suppress_entity(stage: &str) -> bool {
     let Some(flow_mtx) = request_flow() else {
         return false;
     };
     let mut flow = flow_mtx.lock().unwrap_or_else(|e| e.into_inner());
-    flow.allow_or_suppress_entity(stage)
+    flow.allow_or_suppress_entity(stage, entity_limit())
 }
 
 /// Add a structural entity event. Callers supply only IDs, controlled stage/type names,
@@ -526,10 +540,10 @@ impl FlowTracker {
         }
     }
 
-    fn allow_or_suppress_entity(&mut self, stage: &str) -> bool {
+    fn allow_or_suppress_entity(&mut self, stage: &str, limit: u64) -> bool {
         let count = self.entity_emits_by_stage.entry(stage.to_owned()).or_insert(0);
         *count = count.saturating_add(1);
-        if *count <= MAX_TRACE_ENTITY_PER_STAGE {
+        if *count <= limit {
             true
         } else {
             let sup = self
@@ -853,13 +867,13 @@ mod tests {
         let mut tracker = FlowTracker::default();
         let mut saved_allowed = 0u64;
         for _ in 0..(MAX_TRACE_ENTITY_PER_STAGE + 40) {
-            if tracker.allow_or_suppress_entity("draw.saved") {
+            if tracker.allow_or_suppress_entity("draw.saved", MAX_TRACE_ENTITY_PER_STAGE) {
                 saved_allowed += 1;
             }
         }
         let mut pdf_allowed = 0u64;
         for _ in 0..5 {
-            if tracker.allow_or_suppress_entity("pdf.import") {
+            if tracker.allow_or_suppress_entity("pdf.import", MAX_TRACE_ENTITY_PER_STAGE) {
                 pdf_allowed += 1;
             }
         }

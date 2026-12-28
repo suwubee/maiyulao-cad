@@ -109,6 +109,50 @@ return d.save("many.dxf");
     assert!(render_summary["data"]["elapsed_ms"].is_u64(), "{render_summary}");
 }
 
+/// `MAIYULAO_TRACE_COMPLETE` records what the limit leaves out by default, in every stage.
+#[test]
+fn a_complete_trace_records_every_entity() {
+    let ws = hermetic_tempdir();
+    let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+for (let i = 0; i < 257; i++) d.line(0, i, 100, i);
+return d.save("lines.dwg");
+"#;
+    let run = |log: &str, complete: Option<&str>, args: &[&str]| -> Vec<Value> {
+        let log = ws.path().join(log);
+        let mut cmd = hermetic_cmd();
+        cmd.current_dir(ws.path()).env("MAIYULAO_TRACE_JSONL", &log).args(args);
+        if let Some(on) = complete {
+            cmd.env("MAIYULAO_TRACE_COMPLETE", on);
+        }
+        let out = cmd.output().expect("spawn maiyulao-cad");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+        read_jsonl(&log)
+    };
+    let recorded = |events: &[Value], stage: &str| {
+        let of_stage = events.iter().filter(|e| e["data"]["stage"] == stage);
+        of_stage.filter(|e| e["node"] == "trace.entity").count()
+    };
+    let left_out = |events: &[Value]| {
+        let end = events.iter().find(|e| e["node"] == "trace.end").expect("trace.end");
+        end["data"]["trace_entity_suppressed_by_stage"].clone()
+    };
+
+    let save = ["eval", "--workspace", path_str(ws.path()), "--code", script, "--json"];
+    let events = run("draw.jsonl", Some("1"), &save);
+    assert_eq!((recorded(&events, "draw.saved"), left_out(&events)), (257, Value::Null));
+
+    let measure = ["measure", "lines.dwg", "--layout", "Model", "--only", "lengths", "--json"];
+    let stage = "measure.contribution";
+    let events = run("measure.jsonl", Some("1"), &measure);
+    assert_eq!((recorded(&events, stage), left_out(&events)), (257, Value::Null));
+    for (log, complete) in [("default.jsonl", None), ("off.jsonl", Some("0"))] {
+        let events = run(log, complete, &measure);
+        assert_eq!(recorded(&events, stage), 256, "{log}");
+        assert_eq!(left_out(&events), serde_json::json!({ stage: 1 }), "{log}");
+    }
+}
+
 /// `draw.saved` names the spec entry or operation that drew each object (#741).
 #[test]
 fn draw_saved_reports_the_source_of_each_entity() {
