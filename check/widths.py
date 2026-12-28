@@ -26,20 +26,38 @@ P("tiny_x", d => { d.block("W",b=>b.polyline([[0,0],[4000,0]],{width:1000})); d.
 P("dashed", d => { d.linetype && 0; d.block("W",b=>b.polyline([[0,0],[40,0]],{width:10})); d.insert("W",10,50,{scale_x:2,scale_y:1}); });
 P("arrow", d => d.polyline([[10,50],[90,50]],{widths:[[10,0],[0,0]]}));
 P("arrow_small", d => { d.block("W",b=>b.polyline([[0,0],[8000,0]],{widths:[[1000,0],[0,0]]})); d.insert("W",10,50,{scale_x:0.01,scale_y:0.01}); });
+P("arrow_smaller", d => { d.block("W",b=>b.polyline([[0,0],[16000,0]],{widths:[[2000,0],[0,0]]})); d.insert("W",10,50,{scale_x:0.005,scale_y:0.005}); });
+P("arrow_smallest", d => { d.block("W",b=>b.polyline([[0,0],[80000,0]],{widths:[[10000,0],[0,0]]})); d.insert("W",10,50,{scale_x:0.001,scale_y:0.001}); });
 P("arc", d => d.polyline([[10,50],[90,50]],{width:10,bulges:[0.5,0]}));
 P("arc_x", d => { d.block("W",b=>b.polyline([[0,0],[80,0]],{width:10,bulges:[0.5,0]})); d.insert("W",10,50,{scale_x:1,scale_y:1.5}); });
 return true;
 """
 
 def svg_height(path):
-    best = None
-    for m in re.finditer(r'<path[^>]* d="([^"]+)"', open(path, encoding="utf-8").read()):
-        n = [float(v) for v in re.findall(r"-?\d+\.?\d*(?:e-?\d+)?", m.group(1))]
-        ys = n[1::2]
-        if len(n) >= 6:
-            h = max(ys) - min(ys)
-            best = h if best is None else max(best, h)
-    return None if best is None else round(best, 2)
+    """Heights of the filled paths, and the pen widths of the others."""
+    out = []
+    for tag in re.findall(r"<path[^>]*>", open(path, encoding="utf-8").read()):
+        d = re.search(r' d="([^"]+)"', tag).group(1)
+        x = y = 0.0
+        ys = []
+        for cmd, args in re.findall(r"([MLHVZmlhvz])([^MLHVZmlhvz]*)", d):
+            n = [float(v) for v in re.findall(r"-?(?:\d+\.?\d*|\.\d+)", args)]
+            rel = cmd.islower()
+            if cmd in "Hh":
+                pts = [(v, None) for v in n]
+            elif cmd in "Vv":
+                pts = [(None, v) for v in n]
+            else:
+                pts = list(zip(n[::2], n[1::2]))
+            for px, py in pts:
+                x = x if px is None else px + (x if rel else 0)
+                y = y if py is None else py + (y if rel else 0)
+                ys.append(y)
+        pen = re.search(r'stroke-width="([^"]+)"', tag)
+        filled = 'fill="none"' not in tag and "fill=" in tag
+        if ys and max(ys) - min(ys) < 500:
+            out.append(round(max(ys) - min(ys), 2) if filled else "pen %s" % (pen and pen.group(1)))
+    return out[:4]
 
 def png_band(path, x):
     a = np.asarray(Image.open(path).convert("L")).astype(int)
@@ -77,39 +95,4 @@ for name, binary in (("old", OLD), ("new", NEW)):
         except Exception as e:
             print(k, "error", e)
 
-print("--- public drawings, old and new")
-files = sorted(f for f in glob.glob(REPO + "/tests/fixtures/**/*", recursive=True) if f.lower().endswith((".dwg", ".dxf")) and os.path.getsize(f) < 20_000_000)
-print(len(files), "files")
-diff = drawn = 0
-for f in files:
-    row = {}
-    for name, binary in (("old", OLD), ("new", NEW)):
-        ws = tempfile.mkdtemp()
-        out = {}
-        total = 0
-        for ext in ("svg", "pdf", "png"):
-            try:
-                p, t = run(binary, ["render", f, "-o", ws + "/o." + ext, "--layout", "Model"], REPO)
-            except subprocess.TimeoutExpired:
-                out[ext] = "timeout"; continue
-            total += t
-            try:
-                b = open(ws + "/o." + ext, "rb").read()
-            except OSError:
-                out[ext] = "none"; continue
-            if ext == "pdf":
-                b = re.sub(rb"/(CreationDate|ModDate|ID)[^\n]*", b"", b)
-            out[ext] = hashlib.sha1(b).hexdigest()[:8] + " %d" % len(b)
-            if ext == "png":
-                row.setdefault("img", {})[name] = np.asarray(Image.open(ws + "/o.png").convert("L")).astype(int)
-        row[name] = (out, total)
-    same = [e for e in ("svg", "pdf", "png") if row["old"][0].get(e) == row["new"][0].get(e)]
-    drawn += all(row[n][0].get(e) not in (None, "none", "timeout") for n in row if n != "img" for e in ("svg", "pdf", "png"))
-    if len(same) < 3:
-        diff += 1
-        img = row.get("img", {})
-        px = "?"
-        if len(img) == 2 and img["old"].shape == img["new"].shape:
-            d = np.abs(img["old"] - img["new"]); px = "%d pixels > 40, max %d" % ((d > 40).sum(), d.max())
-        print(os.path.basename(f), row["old"][0], row["new"][0], px, "%.1fs %.1fs" % (row["old"][1], row["new"][1]))
-print("changed", diff, "of", len(files), "drawn in all formats:", drawn)
+print("sample", [t[:200] for t in re.findall(r"<path[^>]*>", open(ws + "/xonly.svg", encoding="utf-8").read())][:4])
