@@ -1,6 +1,7 @@
 //! Pure Euclidean 2D segment relation analysis (`doc.segmentRelations(opts)`):
 //! - Optional bbox clipping (`Liang-Barsky`),
-//! - Short-cap separation (`length <= max_cap_len`),
+//! - Short-cap separation (`length <= max_cap_len`, as drawn: what `bbox` cuts off a longer
+//!   line does not make it a cap),
 //! - Same-layer collinear overlap deduplication (`<= collinear_tol`),
 //! - Opposite-face parallel pairing across an explicit distance band (`[min_gap, max_gap]`),
 //! - Cross-layer proximity matching (`against_layers`, within `against_max_gap`).
@@ -523,7 +524,7 @@ fn collect_seg_vecs(
         let Some(sv) = make_seg_vec(fs, bbox) else {
             continue;
         };
-        if max_cap_len > 0.0 && sv.len <= max_cap_len {
+        if max_cap_len > 0.0 && fs.length <= max_cap_len {
             if let Some(map) = acc_map.as_deref_mut() {
                 let acc = map.entry(sv.layer.clone()).or_default();
                 acc.raw_count += 1;
@@ -751,6 +752,28 @@ mod tests {
                 assert!(metric(&got, "unique_len") <= metric(&got, "main_len") + 1e-9, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_long_line_cut_by_the_window_is_no_cap() {
+        let flat = [
+            mock_flat(1, "BAND", [0.0, 0.0], [1000.0, 0.0]),
+            mock_flat(2, "BAND", [0.0, 200.0], [1000.0, 200.0]),
+            mock_flat(3, "BAND", [0.0, 0.0], [0.0, 200.0]),
+            // Short, and closing nothing: the length alone decides.
+            mock_flat(4, "BAND", [500.0, 900.0], [560.0, 900.0]),
+        ];
+        let within = |x0: f64, x1: f64| {
+            let mut by_layer = BTreeMap::new();
+            let bbox = Some([x0, -10.0, x1, 1000.0]);
+            collect_seg_vecs(&flat, bbox, 250.0, Some(&mut by_layer));
+            let acc = &by_layer["BAND"];
+            [acc.main_len, acc.short_cap_len]
+        };
+        assert_eq!(within(-10.0, 1010.0), [2000.0, 260.0]);
+        // The same lines in three windows: the parts add up to the whole.
+        let parts = [within(-10.0, 80.0), within(80.0, 530.0), within(530.0, 1010.0)];
+        assert_eq!(parts, [[160.0, 200.0], [900.0, 30.0], [940.0, 30.0]]);
     }
 
     #[test]
