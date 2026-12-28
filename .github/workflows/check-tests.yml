@@ -1,0 +1,25 @@
+name: What an edit changes in sample_AC1027
+on:
+  push:
+    branches: ["check/edit-1027"]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - run: |
+          (cd rust/cadpeek_rs && cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad 2>&1 | grep -E "^error|Finished" -A8 | tail -20)
+          EXE=$(find "$PWD/rust" -path '*/ci/maiyulao-cad' -type f | head -1)
+          W=$(mktemp -d); mkdir "$W/.git"
+          for f in dwg:in.dwg _ascii.dxf:base.dxf; do curl -sfL -o "$W/${f#*:}" "https://raw.githubusercontent.com/DomCR/ACadSharp/master/samples/sample_AC1027$(echo "${f%%:*}" | sed 's/^dwg$/.dwg/')"; done
+          echo "=== start"; sha256sum "$W"/*; python3 check/run.py "$EXE" "$W" 2>&1; echo "=== middle"
+          (cd "$W/.." && git clone -q --depth 1 --branch 0.13.3 https://github.com/LibreDWG/libredwg libre && cd libre && sh ./autogen.sh && ./configure --disable-bindings --disable-shared --disable-werror && make -j4 -C src && make -j4 -C programs dwgread) > libre.txt 2>&1 || tail -15 libre.txt
+          R=$(find "$W/.." -path '*/programs/dwgread' -type f | head -1); echo "reader $R"
+          for n in in move block; do [ -f "$W/$n.dwg" ] && timeout 300 "$R" -O JSON -o "$W/$n.json.libre" "$W/$n.dwg" > /dev/null 2>&1; done
+          python3 check/libre.py "$W" 2>&1 | cut -c1-1800 | head -150; echo "=== end"
