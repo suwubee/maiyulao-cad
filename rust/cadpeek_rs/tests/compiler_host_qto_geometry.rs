@@ -150,3 +150,32 @@ fn hatch_entities_union_perimeter_segment_relations_and_viewports_work_end_to_en
     assert!((vp_bbox[0].as_f64().unwrap() - 0.0).abs() < 1e-6);
     assert!((vp_bbox[2].as_f64().unwrap() - 500.0).abs() < 1e-6);
 }
+
+#[test]
+fn segment_relations_measure_each_line_once() {
+    let ws = hermetic_tempdir();
+    let got = eval(
+        ws.path(),
+        r#"
+        const a = [0, 0, 1000, 0], b = [0, 0, 10, 0.0005];
+        return [
+          ["ab.dxf", [a, b]],
+          ["ba.dxf", [b, a]],
+          ["gap.dxf", [[0, 0, 500, 0], [500.0009, 0, 1000, 0]]],
+          ["chain.dxf", [0, 0.0009, 0.0018, 0.0027, 0.0036].map((y) => [0, y, 1000, y])],
+        ].map(([file, lines]) => {
+          const d = new cad.Drawing();
+          for (const line of lines) d.line(...line);
+          d.save(file);
+          return cad.open(file).segmentRelations({});
+        });
+        "#,
+    );
+    for (i, expected) in [1000.0, 1000.0, 999.9991, 3000.0].into_iter().enumerate() {
+        let r = &got[i];
+        let unique_len = r["unique_len"].as_f64().unwrap();
+        assert!((unique_len - expected).abs() < 1e-6, "{r}");
+        assert!(unique_len <= r["main_len"].as_f64().unwrap() + 1e-9, "{r}");
+    }
+    assert_eq!(got[0]["unique_len"], got[1]["unique_len"]);
+}
