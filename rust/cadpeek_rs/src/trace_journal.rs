@@ -39,6 +39,50 @@ fn is_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// What `--source` asks for: `instance:ID` is one placement, a bare ID anything an event names.
+#[derive(Clone, Copy)]
+enum Selector<'a> {
+    Instance(&'a str),
+    Any(&'a str),
+}
+
+impl<'a> Selector<'a> {
+    fn parse(source: &'a str) -> Self {
+        match source.strip_prefix("instance:") {
+            Some(id) => Self::Instance(id),
+            None => Self::Any(source),
+        }
+    }
+
+    fn id(self) -> &'a str {
+        let (Self::Instance(id) | Self::Any(id)) = self;
+        id
+    }
+
+    fn matches(self, data: &Value) -> bool {
+        match self {
+            Self::Instance(id) => matches_instance(data, id),
+            Self::Any(id) => matches_source(data, id),
+        }
+    }
+}
+
+/// Events of one placement. Its lineage, handles and parents are shared with other placements,
+/// so they do not count, and `source` counts only where it is an instance.
+fn matches_instance(data: &Value, id: &str) -> bool {
+    let same = |v: &Value| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(id));
+    let detail = &data["detail"];
+    // A request that failed names nothing but the selector it was made with.
+    let source_is_instance = detail["selector"] == "instance"
+        || matches!(
+            data["stage"].as_str(),
+            Some("query.placement" | "query.returned" | "render.placement" | "pdf.mark" | "pdf.import")
+        );
+    source_is_instance && same(&data["source"])
+        || same(&detail["instance"])
+        || same(&detail["pdf_origin"]["instance"])
+}
+
 fn matches_source(data: &Value, selector: &str) -> bool {
     let same = |v: &Value| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(selector));
     let detail = &data["detail"];
@@ -73,7 +117,7 @@ struct Replay {
 
 struct Filter<'a> {
     trace: Option<&'a str>,
-    source: Option<&'a str>,
+    source: Option<Selector<'a>>,
     offset: usize,
     limit: usize,
 }
@@ -141,7 +185,7 @@ impl Replay {
             .is_some_and(|trace| !id.eq_ignore_ascii_case(trace))
             || filter
                 .source
-                .is_some_and(|s| event.node != "trace.entity" || !matches_source(d, s))
+                .is_some_and(|s| event.node != "trace.entity" || !s.matches(d))
         {
             return Ok(());
         }
@@ -200,9 +244,9 @@ pub fn replay(
     offset: usize,
     limit: usize,
 ) -> io::Result<Value> {
-    let source = source.map(|s| s.strip_prefix("instance:").unwrap_or(s));
+    let source = source.map(Selector::parse);
     if trace_id.is_some_and(|s| !is_id(s))
-        || source.is_some_and(str::is_empty)
+        || source.is_some_and(|s| s.id().is_empty())
         || !(1..=1000).contains(&limit)
     {
         return Err(io::Error::new(
@@ -319,6 +363,53 @@ mod tests {
         assert!(!all.to_string().contains("sensitive"));
         assert_eq!(all["diagnostics_skipped"], 1);
         assert_eq!(std::fs::read_to_string(f.path())?, log);
+        Ok(())
+    }
+
+    #[test]
+    fn an_instance_selector_leaves_out_other_placements_of_the_same_entity() -> io::Result<()> {
+        // A is one placement, B the lineage that all placements of the entity share.
+        const OTHER: &str = "cccccccccccccccccccccccccccccccc";
+        let source = |source: &str, selector: &str, instance: Option<&str>| {
+            json!({"stage":"measure.source","source":source,"detail":{
+                "selector":selector, "instance":instance, "ok":instance.is_some(),
+                "lineage_id":instance.map(|_| B), "handle":instance.map(|_| "2A"),
+            }})
+        };
+        let placed = |stage: &str, id: &str| {
+            json!({"stage":stage,"source":id,"detail":{
+                "lineage_id":B, "handle":"2A", "parent":B, "placements":[{"lineage_id":B,"handle":"2A"}]
+            }})
+        };
+        let events = [
+            source(A, "instance", Some(A)),
+            source(B, "instance", None),
+            source(B, "native", Some(OTHER)),
+            placed("render.placement", A),
+            placed("render.placement", OTHER),
+            json!({"stage":"measure.contribution","source":B,"detail":{"pdf_origin":{"instance":A}}}),
+            json!({"stage":"edit.change","source":B,"detail":{"handle":"2A"}}),
+        ];
+        let mut f = NamedTempFile::new()?;
+        f.write_all(begin(A).as_bytes())?;
+        for (i, event) in events.iter().enumerate() {
+            f.write_all(row(A, i + 2, "trace.entity", event.clone()).as_bytes())?;
+        }
+        f.write_all(row(A, events.len() + 2, "trace.end", json!({"ok":true})).as_bytes())?;
+        let found = |selector: &str| -> io::Result<Vec<usize>> {
+            let page = replay(f.path(), None, Some(selector), 0, 100)?;
+            let rows = page["events"].as_array().into_iter().flatten();
+            Ok(rows.filter_map(|e| events.iter().position(|x| *x == e["data"])).collect())
+        };
+        assert_eq!(found(&format!("instance:{A}"))?, [0, 3, 5]);
+        assert_eq!(found(&format!("instance:{OTHER}"))?, [2, 4]);
+        // The lineage is no instance. Only the request that took it for one is found.
+        assert_eq!(found(&format!("instance:{B}"))?, [1]);
+        assert_eq!(found("instance:2A")?, [0usize; 0]);
+        assert_eq!(found(B)?, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(found("2a")?, [0, 2, 3, 4, 6]);
+        let empty = replay(f.path(), None, Some("instance:"), 0, 1).expect_err("no ID");
+        assert_eq!(empty.kind(), io::ErrorKind::InvalidInput);
         Ok(())
     }
 
