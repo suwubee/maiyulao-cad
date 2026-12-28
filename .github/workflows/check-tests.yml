@@ -1,7 +1,7 @@
 name: Polyline width in blocks
 on:
   push:
-    branches: ["check/wide-block"]
+    branches: ["check/wide-pictures"]
 permissions:
   contents: read
 jobs:
@@ -27,15 +27,7 @@ jobs:
           pip install -q pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml > pip.txt 2>&1 || tail -5 pip.txt
           cp -r check /tmp/check
           echo "=== start"
-          python3 scripts/ci/verify_architecture_gates.py --phase p2 2>&1 | tail -3
-          python3 -m pytest -q tests/test_four_dim_gate.py 2>&1 | tail -4
           cd rust/cadpeek_rs
-          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli > a.txt 2>&1 || true
-          cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
-          grep -hE "^error|^warning: unused|panicked|Summary|FAIL" -A6 a.txt b.txt | grep -vE "^--$" | cut -c1-300 | tail -90
-          grep -hE "PASS.*(width_of_a_polyline|wide_polylines)" a.txt | sort -u | cut -c1-160
-          echo "--- clippy on the changed files"
-          RUSTFLAGS= cargo clippy -q --locked -p maiyulao-cad --no-default-features --features cli --all-targets 2>&1 | grep -E "rich_ir/normalize.rs" -B6 | head -60
           T=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
           cargo build -q --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
           cp $T/debug/maiyulao-cad /tmp/new

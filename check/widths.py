@@ -24,10 +24,10 @@ P("nested", d => { d.block("I",b=>b.polyline([[0,0],[0,80]],{width:10})); d.bloc
 P("nested_x", d => { d.block("I",b=>b.polyline([[0,0],[0,40]],{width:10})); d.block("W",b=>b.insert("I",0,0,{rotation_deg:-90})); d.insert("W",10,50,{scale_x:2,scale_y:1}); });
 P("tiny_x", d => { d.block("W",b=>b.polyline([[0,0],[4000,0]],{width:1000})); d.insert("W",10,50,{scale_x:0.02,scale_y:0.01}); });
 P("dashed", d => { d.linetype && 0; d.block("W",b=>b.polyline([[0,0],[40,0]],{width:10})); d.insert("W",10,50,{scale_x:2,scale_y:1}); });
-P("arrow", d => d.polyline([[10,50],[90,50]],{widths:[[10,0]]}));
-P("arrow_small", d => { d.block("W",b=>b.polyline([[0,0],[8000,0]],{widths:[[1000,0]]})); d.insert("W",10,50,{scale:0.01}); });
-P("arc", d => d.polyline([[10,50],[90,50]],{width:10,bulges:[0.5]}));
-P("arc_x", d => { d.block("W",b=>b.polyline([[0,0],[80,0]],{width:10,bulges:[0.5]})); d.insert("W",10,50,{scale_x:1,scale_y:1.5}); });
+P("arrow", d => d.polyline([[10,50],[90,50]],{widths:[[10,0],[0,0]]}));
+P("arrow_small", d => { d.block("W",b=>b.polyline([[0,0],[8000,0]],{widths:[[1000,0],[0,0]]})); d.insert("W",10,50,{scale_x:0.01,scale_y:0.01}); });
+P("arc", d => d.polyline([[10,50],[90,50]],{width:10,bulges:[0.5,0]}));
+P("arc_x", d => { d.block("W",b=>b.polyline([[0,0],[80,0]],{width:10,bulges:[0.5,0]})); d.insert("W",10,50,{scale_x:1,scale_y:1.5}); });
 return true;
 """
 
@@ -63,13 +63,15 @@ def pdf_back(binary, ws, k):
 for name, binary in (("old", OLD), ("new", NEW)):
     ws = tempfile.mkdtemp()
     p, _ = run(binary, ["eval", "--workspace", ws, "--code", SCRIPT, "--json"], ws)
-    print("---", name, p.stdout[:200], p.stderr[-300:])
+    print("---", name)
+    if p.returncode:
+        sys.exit("cannot draw: " + (p.stdout + p.stderr)[-400:])
     for f in sorted(glob.glob(ws + "/*.dwg")):
         k = os.path.basename(f)[:-4]
         for ext in ("png", "svg", "pdf"):
-            p, _ = run(binary, ["render", k + ".dwg", k + "." + ext, "--layout", "Model"], ws)
+            p, _ = run(binary, ["render", k + ".dwg", "-o", k + "." + ext, "--layout", "Model"], ws)
             if p.returncode:
-                print(k, ext, p.stdout[-200:], p.stderr[-200:])
+                sys.exit("cannot render %s.%s: %s" % (k, ext, (p.stdout + p.stderr)[-300:]))
         try:
             print(k.ljust(12), "png", png_band(ws + "/" + k + ".png", 350), "svg", svg_height(ws + "/" + k + ".svg"), "pdf back", pdf_back(binary, ws, k))
         except Exception as e:
@@ -78,7 +80,7 @@ for name, binary in (("old", OLD), ("new", NEW)):
 print("--- public drawings, old and new")
 files = sorted(f for f in glob.glob(REPO + "/tests/fixtures/**/*", recursive=True) if f.lower().endswith((".dwg", ".dxf")) and os.path.getsize(f) < 20_000_000)
 print(len(files), "files")
-diff = 0
+diff = drawn = 0
 for f in files:
     row = {}
     for name, binary in (("old", OLD), ("new", NEW)):
@@ -87,7 +89,7 @@ for f in files:
         total = 0
         for ext in ("svg", "pdf", "png"):
             try:
-                p, t = run(binary, ["render", f, ws + "/o." + ext, "--layout", "Model"], REPO)
+                p, t = run(binary, ["render", f, "-o", ws + "/o." + ext, "--layout", "Model"], REPO)
             except subprocess.TimeoutExpired:
                 out[ext] = "timeout"; continue
             total += t
@@ -102,6 +104,7 @@ for f in files:
                 row.setdefault("img", {})[name] = np.asarray(Image.open(ws + "/o.png").convert("L")).astype(int)
         row[name] = (out, total)
     same = [e for e in ("svg", "pdf", "png") if row["old"][0].get(e) == row["new"][0].get(e)]
+    drawn += all(row[n][0].get(e) not in (None, "none", "timeout") for n in row if n != "img" for e in ("svg", "pdf", "png"))
     if len(same) < 3:
         diff += 1
         img = row.get("img", {})
@@ -109,4 +112,4 @@ for f in files:
         if len(img) == 2 and img["old"].shape == img["new"].shape:
             d = np.abs(img["old"] - img["new"]); px = "%d pixels > 40, max %d" % ((d > 40).sum(), d.max())
         print(os.path.basename(f), row["old"][0], row["new"][0], px, "%.1fs %.1fs" % (row["old"][1], row["new"][1]))
-print("changed", diff, "of", len(files))
+print("changed", diff, "of", len(files), "drawn in all formats:", drawn)
