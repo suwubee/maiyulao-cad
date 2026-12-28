@@ -72,7 +72,7 @@
     layer: WALL_LAYERS,          // 目标墙/饰面图层
     against_layer: BASE_WALLS,   // 可选：叠加比对的土建/基准墙图层
     parallel_gap: [40, 350],     // 按当前图纸单位填入目标双线墙厚度区间，如 mm 单位 [40, 350]
-    max_cap_len: 350,            // 剔除端头封闭短tick线（<= 350mm），不误计入墙长
+    max_cap_len: 350,            // 原始长度 <= 350mm 的线单列为端头封口候选，不计入墙长
     against_max_gap: 350,        // 跨层贴合判距（饰面是否紧贴土建墙面）
     bbox: WORK_BBOX
   });
