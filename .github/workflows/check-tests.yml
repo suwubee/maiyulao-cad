@@ -1,0 +1,45 @@
+name: Tests of the fonts in a saved PDF
+on:
+  push:
+    branches: ["check/pdf-export-standard-fonts"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: |
+          echo "=== start"
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 2>&1 | tail -3
+          cd rust/cadpeek_rs
+          F="--no-default-features --features cli"
+          git checkout -q HEAD~2 -- src
+          echo "--- new test on the old code"
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad $F --test cli_pdf_export_fonts > o.txt 2>&1 || true
+          grep -hE "^error|panicked|Summary" -A5 o.txt | cut -c1-300 | head -30
+          cargo build -q --locked $F --bin maiyulao-cad 2>&1 | tail -3; T=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])'); cp $T/debug/maiyulao-cad /tmp/old-cad
+          git checkout -q HEAD -- src
+          cargo build -q --locked $F --bin maiyulao-cad 2>&1 | tail -3; cp $T/debug/maiyulao-cad /tmp/new-cad
+          echo "--- compare"
+          python3 ../../check/compare.py /tmp/old-cad /tmp/new-cad "$GITHUB_WORKSPACE" 2>&1 | cut -c1-400 | tail -60
+          echo "--- everything with the fix"
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad $F > a.txt 2>&1 || true
+          cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
+          grep -hE "^error|panicked|Summary|FAIL|cli_pdf_export_fonts" -A6 a.txt b.txt | grep -vE "^--$" | cut -c1-300 | tail -90
+          echo "--- clippy"
+          cargo clippy --locked -p maiyulao-cad $F --tests 2>&1 | grep -E "pdf_import.rs|drawing/settings.rs|drawing/mod.rs|cli_pdf_export_fonts|^error|Finished" -B4 | cut -c1-200 | tail -30
+          echo "=== end"
