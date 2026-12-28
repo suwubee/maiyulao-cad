@@ -150,3 +150,42 @@ fn hatch_entities_union_perimeter_segment_relations_and_viewports_work_end_to_en
     assert!((vp_bbox[0].as_f64().unwrap() - 0.0).abs() < 1e-6);
     assert!((vp_bbox[2].as_f64().unwrap() - 500.0).abs() < 1e-6);
 }
+
+#[test]
+fn segment_relations_measure_each_line_once_and_match_only_where_lines_are_close() {
+    let ws = hermetic_tempdir();
+    let got = eval(
+        ws.path(),
+        r#"
+        function relate(file, lines, opts) {
+          const d = new cad.Drawing();
+          for (const [x1, y1, x2, y2, layer] of lines) d.line(x1, y1, x2, y2, { layer: layer || "MAIN" });
+          d.save(file);
+          return cad.open(file).segmentRelations({ layer: "MAIN", ...opts });
+        }
+        const a = [0, 0, 1000, 0], b = [0, 0, 10, 0.0005];
+        const unique = [
+          ["ab.dxf", [a, b]],
+          ["ba.dxf", [b, a]],
+          ["gap.dxf", [[0, 0, 500, 0], [500.0009, 0, 1000, 0]]],
+          ["chain.dxf", [0, 0.0009, 0.0018, 0.0027, 0.0036].map((y) => [0, y, 1000, y])],
+        ].map(([file, lines]) => relate(file, lines, {}));
+        const against = [[0, 1, 1000, 11], [0, 1, 10000, 101], [0, 35, 2000, 5], [0, 5, 1000, 5]];
+        const matched = against.map((line, i) => relate("ref" + i + ".dxf", [a, [...line, "REF"]], {
+          against_layer: "REF",
+          against_max_gap: 20,
+        }).against_matched_len);
+        return { unique, matched };
+        "#,
+    );
+    for (i, expected) in [1000.0, 1000.0, 999.9991, 3000.0].into_iter().enumerate() {
+        let r = &got["unique"][i];
+        let unique_len = r["unique_len"].as_f64().unwrap();
+        assert!((unique_len - expected).abs() < 1e-6, "{r}");
+        assert!(unique_len <= r["main_len"].as_f64().unwrap() + 1e-9, "{r}");
+    }
+    assert_eq!(got["unique"][0]["unique_len"], got["unique"][1]["unique_len"]);
+    for (i, expected) in [1000.0, 1000.0, 0.0, 1000.0].into_iter().enumerate() {
+        assert!((got["matched"][i].as_f64().unwrap() - expected).abs() < 1e-6, "{}", got["matched"]);
+    }
+}
