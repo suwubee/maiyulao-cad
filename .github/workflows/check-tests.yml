@@ -1,0 +1,55 @@
+name: Tests of fit-point splines with tangents
+on:
+  push:
+    branches: ["check/fit-spline-tangents"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - name: Tests
+        run: |
+          echo "=== start"
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 2>&1 | tail -2
+          cd rust/cadpeek_rs
+          bin() { cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad > build.txt 2>&1 || grep -E "^error" -A8 build.txt | head -40; cp "$(find .. -path '*/ci/maiyulao-cad' -type f | head -1)" "$1"; }
+          bin /tmp/new
+          git checkout -q HEAD~2 -- ../crates/cad-kernel/src src; bin /tmp/old; git checkout -q HEAD -- ../crates src
+          W=$(mktemp -d); mkdir "$W/.git"
+          echo "--- samples"; python3 ../../check/samples.py /tmp/old /tmp/new "$W" 2>&1 | cut -c1-900
+          echo "--- everything with the fix"
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli > a.txt 2>&1 || true
+          cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
+          grep -hE "^error|^warning: unused|panicked|Summary|FAIL|end_tangents|fitted_stations|decompiled_fit" -A6 a.txt b.txt | grep -vE "^--$" | cut -c1-240 | tail -120
+          echo "--- new test on the old curve code"
+          python3 - <<'P'
+          import pathlib, subprocess
+          p = pathlib.Path("../crates/cad-kernel/src/curves.rs"); s = p.read_text()
+          s = s.replace("if parameterization == 2 { v } else { unit }", "unit").replace("if pts.len() == 2 && start_tangent.is_none() && end_tangent.is_none() {", "if pts.len() == 2 {")
+          p.write_text(s)
+          P
+          git diff --stat | tail -1
+          cargo nextest run --locked --no-fail-fast -p cad-kernel -E 'test(two_fit_points)' > old.txt 2>&1 || true
+          grep -hE "^error|panicked|Summary|FAIL|PASS" -A3 old.txt | cut -c1-300 | tail -14
+          git checkout -q HEAD -- ../crates
+          echo "--- new decompile test on the old writer"
+          git show HEAD~2:rust/cadpeek_rs/src/compiler_host/decompiler_ext.rs > src/compiler_host/decompiler_ext.rs
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli -E 'test(decompiled_fit)' > old.txt 2>&1 || true
+          grep -hE "^error|panicked|Summary|FAIL|PASS" -A3 old.txt | cut -c1-400 | tail -10
+          git checkout -q HEAD -- src
+          echo "--- clippy"
+          cargo clippy --locked -p cad-kernel --all-targets > c.txt 2>&1 || true
+          grep -nE "curves.rs:(79|80|90|91|102|103|120|126|17[1-5])|prepared.rs" -B4 -A6 c.txt | cut -c1-200 | head -40
+          tail -2 c.txt | cut -c1-200
+          echo "=== end"
