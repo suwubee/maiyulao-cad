@@ -34,6 +34,7 @@ mod relink;
 mod schema;
 pub(crate) mod session;
 mod settings;
+pub(crate) use settings::set_default_fonts;
 mod snap;
 mod stretch;
 mod suggestions;

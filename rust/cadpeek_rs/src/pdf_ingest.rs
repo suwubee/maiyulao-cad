@@ -2933,10 +2933,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let mut doc = CadDocument::new();
     doc.version = acadrust::DxfVersion::AC1027;
     doc.header.measurement = 1;
-    if let Some(std_style) = doc.text_styles.get_mut("Standard") {
-        std_style.font_file.clear();
-        std_style.big_font_file.clear();
-    }
+    crate::drawing::set_default_fonts(&mut doc);
     let mut known_layers = HashSet::new();
     known_layers.insert("0".to_string());
     let mut has_dashed = false;

@@ -171,12 +171,17 @@ pub(super) fn apply_text_styles(
     }
     standard_font_set |= register_text_styles(doc, &text_styles)?;
     if !standard_font_set {
-        if let Some(style) = doc.text_styles.get_mut("Standard") {
-            style.font_file = "simplex.shx".into();
-            style.big_font_file = "gbcbig.shx".into();
-        }
+        set_default_fonts(doc);
     }
     Ok(())
+}
+
+/// Give `Standard` the fonts of a new drawing: `simplex.shx` with `gbcbig.shx` for CJK text.
+pub(crate) fn set_default_fonts(doc: &mut CadDocument) {
+    if let Some(style) = doc.text_styles.get_mut("Standard") {
+        style.font_file = "simplex.shx".into();
+        style.big_font_file = "gbcbig.shx".into();
+    }
 }
 
 pub(super) fn apply_model_view(

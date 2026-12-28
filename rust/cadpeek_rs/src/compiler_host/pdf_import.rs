@@ -378,6 +378,8 @@ pub(super) fn save_doc_as_in_process(
     crate::drawing::lineage::append(&mut doc, Some(opened.version), Vec::new())?;
     if is_pdf {
         doc.version = DxfVersion::AC1027;
+        // The fonts of an opened PDF are empty, so that `inspect` reports none as missing (#850).
+        crate::drawing::set_default_fonts(&mut doc);
     }
     let is_dwg = format == "dwg";
     crate::writeback::publish_document_checked_typed(
