@@ -1,0 +1,21 @@
+name: End tangents of fit-point splines in public files
+on:
+  push:
+    branches: ["check/spline-tangents"]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Look
+        run: |
+          mkdir /tmp/f; cd /tmp/f
+          for r in LibreDWG/libredwg DomCR/ACadSharp mozman/ezdxf haplokuon/netDxf gdsestimating/dxf-parser ixmilia/dxf HakanSeven12/acadrust hakanaktt/acadrust jscad/sample-files qcad/qcad LibreCAD/LibreCAD skymakerolof/dxf bjnortier/dxf OSGeo/gdal; do
+            GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 "https://github.com/$r" "${r//\//_}" 2>/dev/null || echo "no $r"
+          done
+          cd "$GITHUB_WORKSPACE"
+          echo "=== start"; find /tmp/f -iname '*.dxf' | wc -l
+          python3 check/tangents.py /tmp/f 2>&1 | cut -c1-330 > out.txt; wc -l out.txt; grep -v '^skip' out.txt | head -90; echo "=== end"
