@@ -1,10 +1,15 @@
-import json, pathlib, subprocess, sys
+import json, pathlib, re, shutil, subprocess, sys, tempfile
 b, repo = sys.argv[1:3]
+pdf = "/tmp/src/ACadSharp/samples/pdf-definition.pdf"
 def run(*a, cwd=None):
     p = subprocess.run([b, *a], cwd=cwd, capture_output=True, text=True)
     return p.stdout if p.returncode == 0 else "FAILED " + p.stdout[-400:] + p.stderr[-400:]
-for n in ("sample_AC1014.dwg", "sample_AC1015.dwg", "sample_AC1018.dwg", "sample_AC1027.dwg", "sample_AC1032.dwg"):
-    f = pathlib.Path(repo, "tests/fixtures/public_dwgs", n)
-    if not f.exists(): print(n, "not in the repository"); continue
-    js = 'const q = cad.query(%s, { limit: 0 }); return { r: q.degraded_reasons, d: q.degraded, e: q.entities.filter((e) => /UNDERLAY|IMAGE/.test(JSON.stringify(e.type || e.etype))) };' % json.dumps(n)
-    print(n, run("eval", "--workspace", str(f.parent), "--code", js, "--json")[:1500])
+for name in (None, "pdf-definition.pdf", "..\\pdf-definition.pdf"):
+    d = pathlib.Path(tempfile.mkdtemp()); shutil.copy(repo + "/tests/fixtures/public_dwgs/sample_AC1018.dwg", d / "a.dwg")
+    if name: shutil.copy(pdf, d / name)
+    print("## PDF beside the drawing:", name)
+    r = run("render", "a.dwg", "-o", "a.svg", "--json", cwd=d)
+    svg = (d / "a.svg").read_text() if (d / "a.svg").exists() else ""
+    print("  svg", len(svg), re.findall(r"<svg[^>]*>", svg)[:1], "paths", svg.count("<path"), "| reply", r[:500].replace("\n", " "))
+    print("  bbox", " ".join(run("bbox", "a.dwg", "--json", cwd=d).split())[:500])
+    print("  scene", " ".join(run("eval", "--workspace", str(d), "--code", 'const o = cad.open("a.dwg"); return o.summary().bbox;', "--json", cwd=d).split())[:300])

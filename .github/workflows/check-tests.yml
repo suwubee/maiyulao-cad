@@ -22,11 +22,9 @@ jobs:
         run: |
           echo "=== start"
           mkdir /tmp/src && cd /tmp/src
-          for r in LibreDWG/libredwg mozman/ezdxf DomCR/ACadSharp haplokuon/netDxf qcad/qcad; do timeout 300 git clone -q --depth 1 "https://github.com/$r" "$(basename $r)" 2>/dev/null || echo "no $r"; done
+          for r in LibreDWG/libredwg DomCR/ACadSharp haplokuon/netDxf; do timeout 300 git clone -q --depth 1 "https://github.com/$r" "$(basename $r)" 2>/dev/null || echo "no $r"; done
           echo "--- underlays in public DXF files"
-          python3 "$GITHUB_WORKSPACE/check/evidence.py" /tmp/src/libredwg /tmp/src/ezdxf /tmp/src/ACadSharp /tmp/src/netDxf /tmp/src/qcad 2>&1 | cut -c1-1000 | head -80
-          echo "--- PDF files next to them"
-          find /tmp/src -iname '*.pdf' -size -5000k | head -30 | while read -r f; do echo "$f $(grep -a -o -m1 'MediaBox *\[[^]]*\]' "$f" | head -1)"; done
+          python3 "$GITHUB_WORKSPACE/check/evidence.py"
           echo "--- what the program says about the samples"
           cd "$GITHUB_WORKSPACE/rust/cadpeek_rs"
           cargo build -q --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
