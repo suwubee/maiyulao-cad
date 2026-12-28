@@ -32,7 +32,8 @@ pub(super) struct CompressedLogs {
 ///
 /// Guarantees:
 /// - Per-line char length compression is UTF-8 char-boundary safe (`.chars()`).
-/// - Consecutive identical lines fold into `"{line} [x{count}]"`.
+/// - Consecutive identical lines fold into `"{line} [x{count}]"`. They are compared as they were
+///   logged: two lines that differ only in what is left out of the output stay two entries.
 /// - Total entries capped at `<= 16` (12 head + omission marker + 3 tail).
 /// - Serialized JSON byte size capped at `<= 2048` bytes.
 pub(super) fn compress_console_logs(raw_logs: &[String]) -> CompressedLogs {
@@ -48,16 +49,10 @@ pub(super) fn compress_console_logs(raw_logs: &[String]) -> CompressedLogs {
 
     let mut any_truncated = false;
     let mut folded_pairs: Vec<(String, usize)> = Vec::new();
-    for raw in raw_logs {
-        let (line, truncated) = compress_log_line(raw);
+    for same in raw_logs.chunk_by(|a, b| a == b) {
+        let (line, truncated) = compress_log_line(&same[0]);
         any_truncated |= truncated;
-        if let Some(last) = folded_pairs.last_mut() {
-            if last.0 == line {
-                last.1 += 1;
-                continue;
-            }
-        }
-        folded_pairs.push((line, 1));
+        folded_pairs.push((line, same.len()));
     }
 
     let folded: Vec<String> = folded_pairs
@@ -1469,6 +1464,33 @@ mod tests {
         assert!(serialized_json_bytes(&res.logs) <= MAX_LOG_TOTAL_BYTES);
         assert!(res.logs[0].chars().count() <= 260);
         assert!(res.logs[0].contains("...(+"));
+    }
+
+    #[test]
+    fn only_lines_that_were_logged_alike_fold() {
+        let long = |id: &str| format!("{}{id}{}", "x".repeat(180), "y".repeat(120));
+        let chinese = |id: &str| format!("{}{id}{}", "图元".repeat(100), "编号".repeat(60));
+        let fold = |lines: &[String]| compress_console_logs(lines).logs;
+        for (a, b) in [
+            // The part that differs is left out of the output.
+            (long("A"), long("B")),
+            (chinese("甲"), chinese("乙")),
+            // The output shows a line break as a space.
+            ("row 1\nrow 2".to_owned(), "row 1 row 2".to_owned()),
+        ] {
+            let shown = fold(std::slice::from_ref(&a)).remove(0);
+            assert_eq!(fold(&[a.clone(), b.clone()]), [shown.clone(), shown.clone()], "{a}");
+            assert_eq!(fold(&[a.clone(), a.clone()]), [format!("{shown} [x2]")], "{a}");
+            let mixed = [a.clone(), a.clone(), b.clone(), a.clone()];
+            assert_eq!(fold(&mixed), [format!("{shown} [x2]"), shown.clone(), shown.clone()], "{a}");
+        }
+        // Lines that differ count one by one against the limits.
+        let many: Vec<String> = (100..160).map(|i| long(&i.to_string())).collect();
+        let out = compress_console_logs(&many);
+        assert_eq!(out.raw_total, 60);
+        assert_eq!(out.omitted_entries + out.logs.len() - 1, 60, "{:?}", out.logs);
+        assert!(serialized_json_bytes(&out.logs) <= MAX_LOG_TOTAL_BYTES);
+        assert!(out.logs.iter().all(|l| !l.contains("[x")), "{:?}", out.logs);
     }
 
     #[test]
