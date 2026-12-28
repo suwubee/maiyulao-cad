@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use acadrust::entities::raster_image::{ClipBoundary, ImageDisplayFlags, RasterImage};
 use acadrust::objects::{
@@ -18,7 +19,9 @@ use image::{ImageFormat, RgbaImage};
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::error_classify::CadError;
-use crate::rich_ir::raster_vpclip::{MAX_RASTER_FILE_BYTES, MAX_RASTER_PIXELS};
+use crate::rich_ir::raster_vpclip::{
+    premultiply_rgba, DecodedRasterImage, MAX_RASTER_FILE_BYTES, MAX_RASTER_PIXELS,
+};
 
 /// Image export mode for `cad.importPdf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +341,73 @@ fn attach_sort_order_by_stream_seq(doc: &mut CadDocument, mut entries: Vec<(Hand
     }
 }
 
+fn placed_image(
+    ri: &RawRasterImage,
+    file: &str,
+    (origin, u_vec, v_vec): (Vector3, Vector3, Vector3),
+) -> RasterImage {
+    let mut image = RasterImage::new(file, origin, ri.width as f64, ri.height as f64);
+    image.u_vector = u_vec;
+    image.v_vector = v_vec;
+    image.common.layer = ri.layer.clone();
+    image.flags = ImageDisplayFlags::SHOW_IMAGE | ImageDisplayFlags::SHOW_NOT_ALIGNED;
+    if let Some(boundary) = compute_optional_clip_boundary(ri) {
+        image.clip_boundary = boundary;
+        image.clipping_enabled = true;
+        image.flags |= ImageDisplayFlags::USE_CLIPPING_BOUNDARY;
+    }
+    image
+}
+
+/// Start of the names of images that exist only in memory.
+pub(crate) const PAGE_IMAGE: &str = "pdf-image:";
+
+/// Decoded images by the name that their `IMAGE` entities carry.
+pub(crate) type PageImages = HashMap<PathBuf, Arc<DecodedRasterImage>>;
+
+/// Put the images of a page into `doc` in the paint order of the page without writing files.
+/// `room` is what is left of the byte budget. Also returns whether every image found its place.
+pub(crate) fn attach_in_memory(
+    doc: &mut CadDocument,
+    images: Vec<RawRasterImage>,
+    base_stream_order: &[(Handle, usize)],
+    room: &mut usize,
+) -> (PageImages, bool) {
+    let mut decoded = PageImages::new();
+    let mut complete = true;
+    if images.is_empty() {
+        return (decoded, complete);
+    }
+    let mut order = base_stream_order.to_vec();
+    for mut ri in images {
+        let name = format!("{PAGE_IMAGE}{}x{}:{}", ri.width, ri.height, ri.hash_hex);
+        let known = decoded.contains_key(Path::new(&name));
+        let frame = compute_wcs_image_frame(&ri, 1.0).filter(|_| known || ri.rgba.len() <= *room);
+        let placed = frame.and_then(|frame| {
+            doc.add_entity(EntityType::RasterImage(placed_image(&ri, &name, frame))).ok()
+        });
+        let Some(handle) = placed else {
+            complete = false;
+            continue;
+        };
+        order.push((handle, ri.stream_seq));
+        if !known {
+            *room -= ri.rgba.len();
+            premultiply_rgba(&mut ri.rgba);
+            let image = DecodedRasterImage {
+                width: ri.width,
+                height: ri.height,
+                rgba_premul: ri.rgba,
+                raw_jpeg: None,
+                source_path: PathBuf::from(&name),
+            };
+            decoded.insert(PathBuf::from(name), Arc::new(image));
+        }
+    }
+    attach_sort_order_by_stream_seq(doc, order);
+    (decoded, complete)
+}
+
 /// Write deduplicated sidecar PNGs into `<out_dir>/<out_stem>_images/` and attach linked
 /// `IMAGE` + `IMAGEDEF` + `IMAGEDEF_REACTOR` records to `doc` in exact PDF stream painter's order.
 pub(crate) fn write_sidecar_images_and_attach(
@@ -399,17 +469,8 @@ pub(crate) fn write_sidecar_images_and_attach(
             (def_handle, rel_path)
         };
 
-        let mut img_ent = RasterImage::new(&rel_path, origin, ri.width as f64, ri.height as f64);
-        img_ent.u_vector = u_vec;
-        img_ent.v_vector = v_vec;
+        let mut img_ent = placed_image(ri, &rel_path, (origin, u_vec, v_vec));
         img_ent.definition_handle = Some(def_handle);
-        img_ent.common.layer = ri.layer.clone();
-        img_ent.flags = ImageDisplayFlags::SHOW_IMAGE | ImageDisplayFlags::SHOW_NOT_ALIGNED;
-        if let Some(cb) = compute_optional_clip_boundary(ri) {
-            img_ent.clip_boundary = cb;
-            img_ent.clipping_enabled = true;
-            img_ent.flags |= ImageDisplayFlags::USE_CLIPPING_BOUNDARY;
-        }
         if let Ok(img_handle) = doc.add_entity(EntityType::RasterImage(img_ent)) {
             let reactor_handle = doc.allocate_handle();
             let mut reactor = ImageDefinitionReactor::new(img_handle);

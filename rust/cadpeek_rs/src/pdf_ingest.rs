@@ -2261,7 +2261,8 @@ fn decode_single_pdf_page(
     let user_unit = read_page_user_unit(page);
     let pt_to_mm = PT_TO_MM * user_unit;
     let (w_pt, h_pt) = page.render_dimensions();
-    let page_bbox_mm = Rect::new(0.0, 0.0, w_pt as f64 * pt_to_mm, h_pt as f64 * pt_to_mm);
+    let [w_mm, h_mm] = page_size_mm(page);
+    let page_bbox_mm = Rect::new(0.0, 0.0, w_mm, h_mm);
     let init_aff =
         Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
 
@@ -2863,6 +2864,21 @@ fn register_origins(doc: &mut CadDocument, page: &DecodedPdfPage) -> Result<(), 
         cad_kernel::origin::register(doc).map_err(|e| CadError::invalid_args(e.to_string()))?;
     }
     Ok(())
+}
+
+/// Width and height of a page as it is shown, with its rotation applied.
+fn page_size_mm(page: &Page<'_>) -> [f64; 2] {
+    let pt_to_mm = PT_TO_MM * read_page_user_unit(page);
+    let (w_pt, h_pt) = page.render_dimensions();
+    [f64::from(w_pt) * pt_to_mm, f64::from(h_pt) * pt_to_mm]
+}
+
+/// [`page_size_mm`] of one page of a file, without reading what is drawn on it.
+pub(crate) fn read_page_size_mm(path: &Path, page_1based: usize) -> Result<[f64; 2], CadError> {
+    let (pdf, _, _) = crate::pdf_guard::open_pdf_bounded(path)?;
+    let pages = pdf.pages();
+    let index = checked_page_index(path, page_1based, pages.len())?;
+    Ok(page_size_mm(&pages[index]))
 }
 
 fn checked_page_index(path: &Path, page_1based: usize, total_pages: usize) -> Result<usize, CadError> {

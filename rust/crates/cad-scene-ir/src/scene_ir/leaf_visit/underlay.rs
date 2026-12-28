@@ -1,7 +1,7 @@
 //! Bounds of PDF, DWF and DGN underlays.
 use super::*;
-use acadrust::entities::{Underlay, UnderlayDisplayFlags};
-use acadrust::types::{Vector2, Vector3};
+use crate::underlay::clip_outline;
+use acadrust::entities::Underlay;
 
 const EXTENT_UNKNOWN: &str = "underlay_extent_unknown";
 
@@ -17,25 +17,6 @@ pub(in crate::scene_ir) fn split_reasons(
 
 pub(in crate::scene_ir) fn unknown_extents_reason(count: usize) -> Option<String> {
     (count > 0).then(|| format!("{EXTENT_UNKNOWN}({count})"))
-}
-
-/// The clip boundary in the coordinates of the owner. Without an active one the whole page is
-/// shown, and the drawing does not store its size.
-fn clip_outline(underlay: &Underlay) -> Option<Vec<Vector3>> {
-    if !underlay.flags.contains(UnderlayDisplayFlags::CLIPPING) {
-        return None;
-    }
-    match *underlay.clip_boundary_vertices.as_slice() {
-        [] | [_] => None,
-        // Opposite corners of a rectangle along the axes of the page.
-        [a, b] => {
-            let mut rectangle = underlay.clone();
-            rectangle.clip_boundary_vertices =
-                vec![a, Vector2::new(b.x, a.y), b, Vector2::new(a.x, b.y)];
-            Some(rectangle.world_clip_boundary())
-        }
-        _ => Some(underlay.world_clip_boundary()),
-    }
 }
 
 impl BuildCtx<'_> {
@@ -76,7 +57,8 @@ impl BuildCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::entities::{Insert, Line, UnderlayType};
+    use acadrust::entities::{Insert, Line, UnderlayDisplayFlags, UnderlayType};
+    use acadrust::types::{Vector2, Vector3};
 
     fn underlay(x: f64, y: f64) -> Underlay {
         Underlay::at_point(UnderlayType::Pdf, Vector3::new(x, y, 0.0))
