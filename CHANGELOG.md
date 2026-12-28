@@ -4,6 +4,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **算量：`segmentRelations` 跨层匹配与双线配对改为在实际重叠区间内逐点求距 (`#875`)**：`against_matched_len` / `paired_face_len` 不再用伙伴线段两端的整体距离均值判定，而是在投影重叠区间内对有符号垂距（随沿线参数线性变化）与 `[min_gap, max_gap]` 双侧距离带求交并按交集长度累计；远超重叠区外延长的参考线不再被误判为 0，仅端点触及阈值的斜线也不再被整段计入，并正确处理部分匹配、反向绘制、穿过零距离与非零最小间距。
+
 ## [13.4.0] - 2026-12-28
 
 本版汇总 `v13.3.0` 之后的全部 47 项合入更新（含内嵌纯 Rust Web UI 演进、原生 Excel 算量与 QTO 桥接、RTree/HLOD 渲染加速、编译器/反编译器属性保真与多画图保存重构）：
