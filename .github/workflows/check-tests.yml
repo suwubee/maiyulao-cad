@@ -1,0 +1,40 @@
+name: Tests of the bounds with attributes
+on:
+  push:
+    branches: ["check/summary-attributes"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - name: Tests
+        run: |
+          echo "=== start"
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 2>&1 | tail -8
+          cd rust/cadpeek_rs
+          echo "--- new tests on the old code"
+          sed -i '/^        add_attribute_extents(ins, world, ctx, acc, depth);$/d' src/drawing/session.rs
+          git diff --stat | tail -2
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli -E 'test(779)' > old.txt 2>&1 || true
+          grep -hE "^error|panicked|Summary|FAIL|PASS|left:|right:" -A2 old.txt | cut -c1-220 | tail -50
+          git checkout -q HEAD -- src
+          echo "--- everything with the fix"
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli > a.txt 2>&1 || true
+          cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
+          grep -hE "^error|^warning: unused|panicked|Summary|FAIL|779" -A6 a.txt b.txt | grep -vE "^--$" | cut -c1-240 | tail -120
+          echo "--- clippy"
+          cargo clippy --locked -p maiyulao-cad --no-default-features --features cli > c.txt 2>&1 || true
+          grep -nE "session.rs|geometry_core.rs" -B4 -A6 c.txt | cut -c1-200 | head -40
+          tail -2 c.txt | cut -c1-200
+          echo "=== end"
