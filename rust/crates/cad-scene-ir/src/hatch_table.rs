@@ -906,6 +906,16 @@ pub fn even_odd_loops_of_nonzero(loops: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>
     covered.into_iter().flatten().filter(|ring| ring.len() >= 3).collect()
 }
 
+/// What two sets of loops both cover, each of them filled by the even-odd rule.
+pub fn even_odd_intersection(a: Vec<Vec<[f64; 2]>>, b: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>> {
+    use i_overlay::core::fill_rule::FillRule;
+    use i_overlay::core::overlay_rule::OverlayRule;
+    use i_overlay::float::single::SingleFloatOverlay;
+
+    let shapes = a.overlay_as::<i64>(&b, OverlayRule::Intersect, FillRule::EvenOdd);
+    shapes.into_iter().flatten().filter(|ring| ring.len() >= 3).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -42,6 +42,7 @@ use hayro_interpret::{
 use rayon::prelude::*;
 
 use crate::error_classify::CadError;
+use crate::pdf_clip::{is_upright_rect, ClipShape, Side};
 use crate::pdf_curves::{
     bez_to_biarc_polyline, bez_to_clamped_cubic_spline, classify_loop_external_flags,
     fit_circle_or_arc_exact, fit_ellipse_exact, FittedCurve, PdfCurveMode,
@@ -111,6 +112,7 @@ pub(crate) struct PdfExportOutcome {
     pub stroked_text_suspected: bool,
     pub unsupported_shadings: usize,
     pub unsupported_patterns: usize,
+    pub simplified_clips: usize,
     pub scale_ratio: Option<f64>,
     pub scale_source: &'static str,
     pub is_nts: bool,
@@ -357,6 +359,9 @@ struct PdfVectorCollector<'b> {
     unmatched_end: bool,
     clip_stack: Vec<Rect>,
     clip_loops_stack: Vec<Option<Vec<Vec<[f64; 2]>>>>,
+    /// What the clips leave of the rectangle in `clip_stack`, where that is not all of it.
+    clip_shapes: Vec<Option<Arc<ClipShape>>>,
+    simplified_clips: usize,
     opacity_stack: Vec<f32>,
     paths: Vec<RawPathEntity>,
     seen_round_dots: HashMap<(Source, RoundDotKey), usize>,
@@ -419,6 +424,8 @@ impl<'b> PdfVectorCollector<'b> {
             unmatched_end: false,
             clip_stack: Vec::new(),
             clip_loops_stack: Vec::new(),
+            clip_shapes: Vec::new(),
+            simplified_clips: 0,
             opacity_stack: Vec::new(),
             paths: Vec::new(),
             seen_round_dots: HashMap::new(),
@@ -506,6 +513,25 @@ impl<'b> PdfVectorCollector<'b> {
     /// Each explicit clip narrows that page, including when the result is empty.
     fn current_clip(&self) -> Rect {
         self.clip_stack.last().copied().unwrap_or(self.page_bbox_mm)
+    }
+
+    fn current_shape(&self) -> Option<Arc<ClipShape>> {
+        self.clip_shapes.last().cloned().flatten()
+    }
+
+    /// The shape that is left when a clip with these loops is added.
+    fn narrowed_shape(&mut self, loops: &[Vec<[f64; 2]>]) -> Option<Arc<ClipShape>> {
+        let outer = self.current_shape();
+        if matches!(loops, [ring] if is_upright_rect(ring)) {
+            return outer;
+        }
+        let left = outer.as_ref().map_or_else(|| loops.to_vec(), |s| s.clip_loops(loops.to_vec()));
+        let shape = ClipShape::new(left).map(Arc::new);
+        if shape.is_none() {
+            self.simplified_clips = self.simplified_clips.saturating_add(1);
+            return outer;
+        }
+        shape
     }
 
     #[inline]
@@ -980,9 +1006,10 @@ fn fill_rule(mode: &DrawMode) -> Option<FillRule> {
     }
 }
 
-struct SubpathCtx {
+struct SubpathCtx<'a> {
     transform: Affine,
     clip: Rect,
+    shape: Option<&'a ClipShape>,
     /// The rule of a filled area, or `None` for a stroke.
     fill: Option<FillRule>,
     is_white_fill: bool,
@@ -1096,7 +1123,7 @@ fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
     pts
 }
 
-fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
+fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx<'_>) -> Vec<RawGeom> {
     let subpaths = split_raw_and_transformed_subpaths(path, ctx.transform);
     if let Some(rule) = ctx.fill {
         let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
@@ -1144,6 +1171,9 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
         if rule == FillRule::NonZero {
             loops = crate::hatch_table::even_odd_loops_of_nonzero(loops);
         }
+        if let Some(shape) = ctx.shape {
+            loops = shape.clip_loops(loops);
+        }
         return if loops.is_empty() {
             Vec::new()
         } else {
@@ -1162,7 +1192,9 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             if ctx.line_cap == Cap::Round {
                 if let Some(d) = ctx.stroke_width_mm.filter(|d| d.is_finite() && *d > 0.0) {
                     let c_pt = ctx.transform * p0;
-                    let in_clip = ctx.clip.overlaps(Rect::from_center_size(c_pt, (d, d)));
+                    let dot = Rect::from_center_size(c_pt, (d, d));
+                    let in_clip = ctx.clip.overlaps(dot)
+                        && ctx.shape.is_none_or(|s| s.side(dot) != Side::Outside);
                     if in_clip && c_pt.x.is_finite() && c_pt.y.is_finite() {
                         out.push(RawGeom::RoundDot {
                             center: [c_pt.x, c_pt.y],
@@ -1178,11 +1210,18 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
         if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
             continue;
         }
-        let clipped_inside = ctx.clip.contains_rect(bb);
+        let explicit_closed = sp.iter().any(|el| matches!(el, PathEl::ClosePath));
+        let in_shape = match ctx.shape.map(|s| (s, s.side(bb))) {
+            None | Some((_, Side::Inside)) => true,
+            Some((_, Side::Outside)) => continue,
+            Some((shape, Side::Crossing)) => {
+                shape.holds(&flatten_bez_points(&bez, adaptive_flatten_tol(bb)), explicit_closed)
+            }
+        };
+        let clipped_inside = in_shape && ctx.clip.contains_rect(bb);
         let has_curves = sp
             .iter()
             .any(|el| matches!(el, PathEl::CurveTo(..) | PathEl::QuadTo(..)));
-        let explicit_closed = sp.iter().any(|el| matches!(el, PathEl::ClosePath));
 
         if has_curves && clipped_inside {
             if let Some(c) = fit_circle_or_arc_exact(&sp, &bez, explicit_closed)
@@ -1203,7 +1242,7 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
         }
         let pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
-        emit_stroke(&mut out, pts, explicit_closed, (!clipped_inside).then_some(ctx.clip));
+        emit_stroke(&mut out, pts, explicit_closed, (!clipped_inside).then_some(ctx));
     }
     out
 }
@@ -1212,7 +1251,7 @@ fn emit_stroke(
     out: &mut Vec<RawGeom>,
     mut pts: Vec<[f64; 2]>,
     mut closed: bool,
-    clip: Option<Rect>,
+    clip: Option<&SubpathCtx<'_>>,
 ) {
     if pts.len() < 2 {
         return;
@@ -1226,7 +1265,7 @@ fn emit_stroke(
             }
         }
     }
-    let Some(rect) = clip else {
+    let Some(ctx) = clip else {
         emit_points(out, pts, closed);
         return;
     };
@@ -1235,8 +1274,11 @@ fn emit_stroke(
     if closed && pts.len() >= 3 {
         pts.push(pts[0]);
     }
-    for run in crate::pdf_guard::clip_polyline_rect(&pts, rect) {
-        emit_points(out, run, false);
+    for run in crate::pdf_guard::clip_polyline_rect(&pts, ctx.clip) {
+        match ctx.shape {
+            Some(shape) => shape.clip_polyline(&run).into_iter().for_each(|part| emit_points(out, part, false)),
+            None => emit_points(out, run, false),
+        }
     }
 }
 
@@ -1259,6 +1301,7 @@ impl<'b> PdfVectorCollector<'b> {
         clip: Rect,
         fill: Option<FillRule>,
     ) -> Vec<Vec<[f64; 2]>> {
+        let shape = self.current_shape();
         let tr_bb = (transform * path.clone()).bounding_box();
         let is_full_page_sh = tr_bb.x0.is_finite()
             && tr_bb.y0.is_finite()
@@ -1266,7 +1309,8 @@ impl<'b> PdfVectorCollector<'b> {
             && tr_bb.y1.is_finite()
             && (tr_bb.width().abs() * tr_bb.height().abs()) >= 0.96 * self.page_area_mm2;
         if is_full_page_sh {
-            if let Some(active_loops) = self.clip_loops_stack.iter().rev().flatten().next() {
+            let last_clip = self.clip_loops_stack.iter().rev().flatten().next().map(Vec::as_slice);
+            if let Some(active_loops) = shape.as_deref().map(ClipShape::loops).or(last_clip) {
                 let mut out = Vec::new();
                 for ring in active_loops {
                     let pts = crate::pdf_guard::clip_polygon_rect(ring, clip);
@@ -1282,6 +1326,7 @@ impl<'b> PdfVectorCollector<'b> {
         let ctx = SubpathCtx {
             transform,
             clip,
+            shape: shape.as_deref(),
             fill,
             is_white_fill: false,
             page_area_mm2: self.page_area_mm2,
@@ -1431,10 +1476,12 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 return;
             }
         };
+        let shape = self.current_shape();
         if let Some(rule) = fill_rule(draw_mode) {
             let ctx = SubpathCtx {
                 transform: props.transform,
                 clip,
+                shape: shape.as_deref(),
                 fill: Some(rule),
                 is_white_fill: rgb.is_some_and(crate::pdf_guard::is_near_white_rgb),
                 page_area_mm2: self.page_area_mm2,
@@ -1461,6 +1508,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let ctx = SubpathCtx {
                 transform: props.transform,
                 clip,
+                shape: shape.as_deref(),
                 fill: None,
                 is_white_fill: false,
                 page_area_mm2: self.page_area_mm2,
@@ -1491,6 +1539,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let ctx = SubpathCtx {
                 transform: Affine::IDENTITY,
                 clip: self.current_clip(),
+                shape: None,
                 fill: Some(clip_path.fill),
                 is_white_fill: false,
                 page_area_mm2: self.page_area_mm2,
@@ -1505,11 +1554,14 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     _ => Vec::new(),
                 })
                 .collect();
+            let shape = self.narrowed_shape(&loops);
+            self.clip_shapes.push(shape);
             self.clip_loops_stack
                 .push((!loops.is_empty()).then_some(loops));
         } else {
             self.clip_stack.push(self.current_clip());
             self.clip_loops_stack.push(None);
+            self.clip_shapes.push(self.current_shape());
         }
     }
 
@@ -1517,11 +1569,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
         let previous = self.current_clip();
         self.clip_stack.push(if rect.is_finite() { previous.intersect(*rect) } else { previous });
         self.clip_loops_stack.push(None);
+        self.clip_shapes.push(self.current_shape());
     }
 
     fn pop_clip(&mut self) {
         self.clip_stack.pop();
         self.clip_loops_stack.pop();
+        self.clip_shapes.pop();
     }
 
     fn push_transparency_group(
@@ -1579,6 +1633,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
         if clip.is_zero_area() {
             return;
         }
+        let shape = self.current_shape();
         let layer = self.current_layer();
         for g in glyph_run.glyphs() {
             let text_str = self.resolve_glyph_text(g);
@@ -1627,7 +1682,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let up = kurbo::Vec2::new(-uy * height_mm, ux * height_mm);
             let glyph_bounds = Rect::from_points(origin, endpoint)
                 .union(Rect::from_points(origin + up, endpoint + up));
-            if !clip.overlaps(glyph_bounds) {
+            let hidden = shape.as_ref().is_some_and(|s| s.side(glyph_bounds) == Side::Outside);
+            if hidden || !clip.overlaps(glyph_bounds) {
                 continue;
             }
             let font_key = match &**g {
@@ -1671,6 +1727,15 @@ impl Device<'_> for PdfVectorCollector<'_> {
         );
         if area <= 0.0 {
             return;
+        }
+        if let Some(shape) = self.current_shape() {
+            let size = Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height()));
+            match shape.side(props.transform.transform_rect_bbox(size).intersect(clip_rect)) {
+                Side::Inside => {}
+                Side::Outside => return,
+                // An image is only cut to a rectangle.
+                Side::Crossing => self.simplified_clips = self.simplified_clips.saturating_add(1),
+            }
         }
         self.raster_images = self.raster_images.saturating_add(1);
         self.raster_area_mm2 = (self.raster_area_mm2 + area).min(self.page_area_mm2);
@@ -2208,6 +2273,7 @@ struct DecodedPdfPage {
     page_area_mm2: f64,
     unsupported_shadings: usize,
     unsupported_patterns: usize,
+    simplified_clips: usize,
     truncated_entities: bool,
     scale: PdfScaleResolution,
 }
@@ -2339,6 +2405,7 @@ fn decode_single_pdf_page(
         page_area_mm2: collector.page_area_mm2,
         unsupported_shadings: collector.unsupported_shadings,
         unsupported_patterns: collector.unsupported_patterns,
+        simplified_clips: collector.simplified_clips,
         truncated_entities: collector.truncated_entities,
         scale,
     })
@@ -2949,6 +3016,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let short_strokes = decoded.short_strokes;
     let unsupported_shadings = decoded.unsupported_shadings;
     let unsupported_patterns = decoded.unsupported_patterns;
+    let simplified_clips = decoded.simplified_clips;
     let truncated_entities = decoded.truncated_entities;
     let is_nts = decoded.scale.is_nts;
     let (mut scale_ratio, mut scale_source, mut coord_scale, mut insunits) = match scale_mode {
@@ -3031,6 +3099,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         stroked_text_suspected,
         unsupported_shadings,
         unsupported_patterns,
+        simplified_clips,
         scale_ratio,
         scale_source,
         is_nts,
@@ -3987,28 +4056,86 @@ mod tests {
         assert!(saw_white_fill && saw_aci7_text && saw_clipped_line);
     }
 
+    /// The area of the hatches of a page, in square points. A HATCH fills by the even-odd rule. If
+    /// all corners are whole points, the middles of the squares of one point add up to it exactly.
+    fn covered(stream: &str) -> usize {
+        let out = import_source_page(stream, Default::default()).unwrap();
+        let loops: Vec<Vec<Vector3>> = out.doc.entities()
+            .filter_map(|e| match e { EntityType::Hatch(h) => Some(h), _ => None })
+            .flat_map(|h| &h.paths)
+            .flat_map(|p| &p.edges)
+            .filter_map(|e| match e { BoundaryEdge::Polyline(p) => Some(p.vertices.clone()), _ => None })
+            .collect();
+        let inside = |x: f64, y: f64| {
+            let crossings = loops.iter().flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)))
+                .filter(|(a, b)| (a.y > y) != (b.y > y) && x < a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x));
+            crossings.count() % 2 == 1
+        };
+        (0..360 * 180_i32).filter(|i| {
+            let (x, y) = (f64::from(i % 360) + 0.5, f64::from(i / 360) + 0.5);
+            inside(x * PT_TO_MM, y * PT_TO_MM)
+        }).count()
+    }
+
+    #[test]
+    fn strokes_and_areas_end_at_the_shape_of_the_clip() {
+        // The visible pieces of the line, as points along the page.
+        let pieces = |stream: &str| -> Vec<(f64, f64)> {
+            let out = import_source_page(stream, Default::default()).unwrap();
+            assert_eq!(out.simplified_clips, 0);
+            let mut pieces: Vec<_> = out.doc.entities().filter_map(|e| match e {
+                EntityType::Line(l) => Some((l.start.x.min(l.end.x), l.start.x.max(l.end.x))),
+                _ => None,
+            }).map(|(a, b)| ((a / PT_TO_MM * 1e4).round() / 1e4, (b / PT_TO_MM * 1e4).round() / 1e4)).collect();
+            pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+            pieces
+        };
+        let (outer, inner) = ("36 36 216 108 re", "108 54 72 72 re");
+        let turned = "108 54 m 108 126 l 180 126 l 180 54 l h";
+        let line = "2 w 18 72 m 270 72 l S";
+        let around = [(36.0, 108.0), (180.0, 252.0)];
+        for (clip, want) in [
+            (format!("{outer} {inner} W* n"), &around[..]),
+            (format!("{outer} {inner} W n"), &[(36.0, 252.0)][..]),
+            (format!("{outer} {turned} W n"), &around[..]),
+            (format!("{outer} {turned} W* n"), &around[..]),
+            (format!("{outer} W n"), &[(36.0, 252.0)][..]),
+            ("36 36 72 108 re 180 36 72 108 re W n".to_owned(), &around[..]),
+            ("36 36 m 252 36 l 36 144 l h W n".to_owned(), &[(36.0, 180.0)][..]),
+            // A clip inside another one, in both orders.
+            (format!("{outer} {inner} W* n 90 36 108 108 re W n"), &[(90.0, 108.0), (180.0, 198.0)][..]),
+            (format!("90 36 108 108 re W n {outer} {inner} W* n"), &[(90.0, 108.0), (180.0, 198.0)][..]),
+            (format!("{outer} {inner} W* n 36 36 m 252 36 l 36 144 l h W n"), &[(36.0, 108.0)][..]),
+            (format!("{outer} {inner} W* n 120 60 40 40 re W n"), &[][..]),
+        ] {
+            assert_eq!(pieces(&format!("{clip} {line}")), want, "{clip}");
+            // The clip ends with the graphics state that it belongs to.
+            assert_eq!(pieces(&format!("q {clip} Q {line}")), [(18.0, 270.0)], "{clip}");
+        }
+        let holed = 216 * 108 - 72 * 72;
+        assert_eq!(covered(&format!("{outer} {inner} W* n 0 0 360 180 re f")), holed);
+        assert_eq!(covered(&format!("{outer} {inner} W* n 0 0 144 180 re f")), holed / 2);
+        assert_eq!(covered(&format!("{outer} {inner} W* n 120 60 40 40 re f")), 0);
+
+        // What the clip leaves whole keeps its kind, and text in the hole is not visible.
+        let circle = "82 72 m 82 77.523 77.523 82 72 82 c 66.477 82 62 77.523 62 72 c \
+            62 66.477 66.477 62 72 62 c 77.523 62 82 66.477 82 72 c h S";
+        let text = "BT /F1 9 Tf 130 90 Td (HOLE) Tj ET BT /F1 9 Tf 50 90 Td (SEEN) Tj ET";
+        let out = import_source_page(&format!("{outer} {inner} W* n {circle} 40 40 200 100 re S {text}"), Default::default()).unwrap();
+        assert!(out.doc.entities().any(|e| matches!(e, EntityType::Circle(_))));
+        assert!(out.doc.entities().any(|e| matches!(e, EntityType::LwPolyline(p) if p.is_closed)));
+        let texts: Vec<_> = out.doc.entities().filter_map(|e| match e { EntityType::Text(t) => Some(t.value.as_str()), _ => None }).collect();
+        assert_eq!(texts, ["SEEN"]);
+
+        // An image in the hole is not visible either. One that the hole cuts is kept, and counted.
+        for (image, images, simplified) in [("40 0 0 20 120 60", 0, 0), ("40 0 0 20 40 60", 1, 0), ("80 0 0 20 40 60", 1, 1)] {
+            let out = import_clipped_page(&format!("{outer} {inner} W* n q {image} cm /Im0 Do Q"), 0);
+            assert_eq!((out.images.len(), out.simplified_clips), (images, simplified), "{image}");
+        }
+    }
+
     #[test]
     fn a_filled_path_covers_what_its_rule_says() {
-        // A HATCH fills by the even-odd rule. All corners are whole points, so the middles of the
-        // squares of one point add up to the exact area.
-        let covered = |stream: &str| {
-            let out = import_source_page(stream, Default::default()).unwrap();
-            let loops: Vec<Vec<Vector3>> = out.doc.entities()
-                .filter_map(|e| match e { EntityType::Hatch(h) => Some(h), _ => None })
-                .flat_map(|h| &h.paths)
-                .flat_map(|p| &p.edges)
-                .filter_map(|e| match e { BoundaryEdge::Polyline(p) => Some(p.vertices.clone()), _ => None })
-                .collect();
-            let inside = |x: f64, y: f64| {
-                let crossings = loops.iter().flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)))
-                    .filter(|(a, b)| (a.y > y) != (b.y > y) && x < a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x));
-                crossings.count() % 2 == 1
-            };
-            (0..360 * 180_i32).filter(|i| {
-                let (x, y) = (f64::from(i % 360) + 0.5, f64::from(i / 360) + 0.5);
-                inside(x * PT_TO_MM, y * PT_TO_MM)
-            }).count()
-        };
         let (outer, inner) = ("36 36 216 108 re", "108 54 72 72 re");
         let turned = "108 54 m 108 126 l 180 126 l 180 54 l h";
         let (all, holed) = (216 * 108, 216 * 108 - 72 * 72);
