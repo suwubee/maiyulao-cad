@@ -14,8 +14,13 @@ use crate::CadError;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde_json::{json, Map, Value};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
+/// Two segments share a stretch only when it is longer than this.
+const MIN_STRETCH: f64 = 1e-9;
+
+/// A segment of length `len` that runs from `a` to `b` along `(ux, uy)`.
 #[derive(Debug, Clone)]
 struct SegVec {
     layer: String,
@@ -209,9 +214,13 @@ fn clip_segment_bbox(
 }
 
 fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
+    // The ends go in a fixed order, so that no result depends on which end was drawn first.
+    let backwards = (s.x2, s.y2) < (s.x1, s.y1);
+    let (p, q) = ([s.x1, s.y1], [s.x2, s.y2]);
+    let (p, q) = if backwards { (q, p) } else { (p, q) };
     let (a, b) = match bbox {
-        Some(bb) => clip_segment_bbox([s.x1, s.y1], [s.x2, s.y2], bb)?,
-        None => ([s.x1, s.y1], [s.x2, s.y2]),
+        Some(bb) => clip_segment_bbox(p, q, bb)?,
+        None => (p, q),
     };
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
@@ -219,16 +228,13 @@ fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
     if len <= 1e-12 || !len.is_finite() {
         return None;
     }
-    let (ux_raw, uy_raw) = (dx / len, dy / len);
-    let flip = ux_raw < -1e-12 || (ux_raw.abs() <= 1e-12 && uy_raw < 0.0);
-    let (ux, uy) = if flip { (-ux_raw, -uy_raw) } else { (ux_raw, uy_raw) };
     Some(SegVec {
         layer: s.layer.clone(),
         layer_low: s.layer.to_ascii_lowercase(),
         a,
         b,
-        ux,
-        uy,
+        ux: dx / len,
+        uy: dy / len,
         len,
     })
 }
@@ -248,27 +254,27 @@ fn build_rtree(segs: &[SegVec], pad: f64) -> RTree<GeomWithData<Rectangle<[f64; 
     RTree::bulk_load(items)
 }
 
-fn merged_intervals(mut ivs: Vec<(f64, f64)>, bridge_gap: f64) -> Vec<(f64, f64)> {
-    if ivs.is_empty() {
-        return ivs;
-    }
+fn envelope(s: &SegVec, pad: f64) -> AABB<[f64; 2]> {
+    AABB::from_corners(
+        [s.a[0].min(s.b[0]) - pad, s.a[1].min(s.b[1]) - pad],
+        [s.a[0].max(s.b[0]) + pad, s.a[1].max(s.b[1]) + pad],
+    )
+}
+
+fn merged_intervals(mut ivs: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     ivs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    let mut out = Vec::with_capacity(ivs.len());
-    let mut cur = ivs[0];
-    for (s, e) in ivs.into_iter().skip(1) {
-        if s <= cur.1 + bridge_gap {
-            cur.1 = cur.1.max(e);
-        } else {
-            out.push(cur);
-            cur = (s, e);
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(ivs.len());
+    for (s, e) in ivs {
+        match out.last_mut() {
+            Some(cur) if s <= cur.1 => cur.1 = cur.1.max(e),
+            _ => out.push((s, e)),
         }
     }
-    out.push(cur);
     out
 }
 
 fn sum_intervals(ivs: Vec<(f64, f64)>) -> f64 {
-    merged_intervals(ivs, 0.0)
+    merged_intervals(ivs)
         .into_iter()
         .map(|(s, e)| (e - s).max(0.0))
         .sum()
@@ -282,78 +288,123 @@ fn project_to_line(p: [f64; 2], origin: [f64; 2], ux: f64, uy: f64) -> (f64, f64
     (along, perp)
 }
 
-fn deduplicate_collinear(main: &[SegVec], cfg: &RelationsCfg) -> Vec<SegVec> {
-    if main.is_empty() {
-        return Vec::new();
+/// The stretch of `u` that `v` runs alongside, and how far from the line of `u` it is at the
+/// farther end of that stretch. What `v` does beyond `u` has no part in it.
+fn shared_stretch(u: &SegVec, v: &SegVec, cos_tol: f64) -> Option<((f64, f64), f64)> {
+    if (u.ux * v.ux + u.uy * v.uy).abs() < cos_tol {
+        return None;
     }
-    let tree = build_rtree(main, cfg.collinear_tol);
-    let mut uf = UnionFind::new(main.len());
-    for (i, si) in main.iter().enumerate() {
-        let env = AABB::from_corners(
-            [si.a[0].min(si.b[0]) - cfg.collinear_tol, si.a[1].min(si.b[1]) - cfg.collinear_tol],
-            [si.a[0].max(si.b[0]) + cfg.collinear_tol, si.a[1].max(si.b[1]) + cfg.collinear_tol],
-        );
-        for entry in tree.locate_in_envelope_intersecting(env) {
-            let j = entry.data;
-            if j <= i || main[j].layer_low != si.layer_low {
-                continue;
-            }
-            let sj = &main[j];
-            if (si.ux * sj.ux + si.uy * sj.uy).abs() < cfg.cos_tol {
-                continue;
-            }
-            let (ta0, pa) = project_to_line(si.a, si.a, si.ux, si.uy);
-            let (ta1, _) = project_to_line(si.b, si.a, si.ux, si.uy);
-            let (tb0, pb0) = project_to_line(sj.a, si.a, si.ux, si.uy);
-            let (tb1, pb1) = project_to_line(sj.b, si.a, si.ux, si.uy);
-            let _ = pa;
-            if pb0 > cfg.collinear_tol || pb1 > cfg.collinear_tol {
-                continue;
-            }
-            let ia = (ta0.min(ta1), ta0.max(ta1));
-            let ib = (tb0.min(tb1), tb0.max(tb1));
-            if ia.1 + cfg.collinear_tol >= ib.0 && ib.1 + cfg.collinear_tol >= ia.0 {
-                uf.union(i, j);
-            }
-        }
+    // Along `u` from its start, and to its left: `v` may change sides on the way.
+    let seen_from_u = |p: [f64; 2]| {
+        let (dx, dy) = (p[0] - u.a[0], p[1] - u.a[1]);
+        (dx * u.ux + dy * u.uy, dy * u.ux - dx * u.uy)
+    };
+    let ((v0, d0), (v1, d1)) = (seen_from_u(v.a), seen_from_u(v.b));
+    let (t0, t1) = (v0.min(v1).max(0.0), v0.max(v1).min(u.len));
+    if t1 - t0 <= MIN_STRETCH {
+        return None;
     }
+    let distance_at = |t: f64| (d0 + (d1 - d0) * (t - v0) / (v1 - v0)).abs();
+    Some(((t0, t1), distance_at(t0).max(distance_at(t1))))
+}
 
-    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for idx in 0..main.len() {
-        groups.entry(uf.find(idx)).or_default().push(idx);
+/// Longest first; segments of one length go by where they are, not by when they were drawn.
+fn longest_first(a: &SegVec, b: &SegVec) -> Ordering {
+    let ends = |s: &SegVec| [s.a[0], s.a[1], s.b[0], s.b[1]];
+    b.len
+        .total_cmp(&a.len)
+        .then_with(|| {
+            ends(a)
+                .into_iter()
+                .zip(ends(b))
+                .map(|(x, y)| x.total_cmp(&y))
+                .find(|order| order.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| a.layer.cmp(&b.layer))
+}
+
+/// Add to `kept` the parts of `seg` outside the `covered` stretches.
+fn push_uncovered(seg: &SegVec, covered: Vec<(f64, f64)>, kept: &mut Vec<SegVec>) {
+    if covered.is_empty() {
+        kept.push(seg.clone());
+        return;
     }
-    let mut unique = Vec::with_capacity(groups.len());
-    for (_, idxs) in groups {
-        let rep_idx = idxs
-            .iter()
-            .copied()
-            .max_by(|&a, &b| main[a].len.total_cmp(&main[b].len))
-            .unwrap_or(idxs[0]);
-        let rep = &main[rep_idx];
-        let ivs: Vec<(f64, f64)> = idxs
-            .iter()
-            .map(|&idx| {
-                let s = &main[idx];
-                let (t0, _) = project_to_line(s.a, rep.a, rep.ux, rep.uy);
-                let (t1, _) = project_to_line(s.b, rep.a, rep.ux, rep.uy);
-                (t0.min(t1), t0.max(t1))
-            })
-            .collect();
-        for (s, e) in merged_intervals(ivs, cfg.collinear_tol) {
-            let len = e - s;
-            if len <= 1e-12 {
-                continue;
-            }
-            unique.push(SegVec {
-                layer: rep.layer.clone(),
-                layer_low: rep.layer_low.clone(),
-                a: [rep.a[0] + s * rep.ux, rep.a[1] + s * rep.uy],
-                b: [rep.a[0] + e * rep.ux, rep.a[1] + e * rep.uy],
-                ux: rep.ux,
-                uy: rep.uy,
-                len,
+    let point = |t: f64| [seg.a[0] + t * seg.ux, seg.a[1] + t * seg.uy];
+    let mut from = 0.0;
+    for (start, end) in merged_intervals(covered).into_iter().chain([(seg.len, seg.len)]) {
+        if start - from > MIN_STRETCH {
+            kept.push(SegVec {
+                a: point(from),
+                b: point(start),
+                len: start - from,
+                ..seg.clone()
             });
         }
+        from = end;
+    }
+}
+
+/// Whether the shorter of two segments lies on the line of the longer one and meets it, with
+/// no more than `collinear_tol` between them.
+fn continues(a: &SegVec, b: &SegVec, cfg: &RelationsCfg) -> bool {
+    let tol = cfg.collinear_tol;
+    let (long, short) = if a.len >= b.len { (a, b) } else { (b, a) };
+    let (t0, d0) = project_to_line(short.a, long.a, long.ux, long.uy);
+    let (t1, d1) = project_to_line(short.b, long.a, long.ux, long.uy);
+    a.layer_low == b.layer_low
+        && (a.ux * b.ux + a.uy * b.uy).abs() >= cfg.cos_tol
+        && d0.max(d1) <= tol
+        && t0.min(t1) <= long.len + tol
+        && t0.max(t1) >= -tol
+}
+
+/// Count the lines that the kept stretches make up. Stretches that continue each other count
+/// as one line; that joins them in the count only, a gap between them adds no length.
+fn count_lines(kept: &[SegVec], cfg: &RelationsCfg, by_layer: &mut BTreeMap<String, LayerAccum>) {
+    let tree = build_rtree(kept, cfg.collinear_tol);
+    let mut lines = UnionFind::new(kept.len());
+    for (i, seg) in kept.iter().enumerate() {
+        for entry in tree.locate_in_envelope_intersecting(envelope(seg, cfg.collinear_tol)) {
+            let j = entry.data;
+            if j > i && continues(seg, &kept[j], cfg) {
+                lines.union(i, j);
+            }
+        }
+    }
+    for (i, seg) in kept.iter().enumerate() {
+        if lines.find(i) == i {
+            by_layer.entry(seg.layer.clone()).or_default().unique_count += 1;
+        }
+    }
+}
+
+/// Keep every line once: a stretch goes when it runs within `collinear_tol` of a segment that
+/// is already kept. So nothing goes for the sake of a line that went itself, however long the
+/// chain of close neighbours, and what is kept is never longer than what was drawn.
+fn deduplicate_collinear(main: &[SegVec], cfg: &RelationsCfg) -> Vec<SegVec> {
+    let mut order: Vec<usize> = (0..main.len()).collect();
+    order.sort_by(|&i, &j| longest_first(&main[i], &main[j]));
+    let tree = build_rtree(main, cfg.collinear_tol);
+    let mut unique: Vec<SegVec> = Vec::with_capacity(main.len());
+    // Where the kept stretches of each segment are in `unique`.
+    let mut kept_of = vec![(0usize, 0usize); main.len()];
+    for idx in order {
+        let seg = &main[idx];
+        let mut covered = Vec::new();
+        for entry in tree.locate_in_envelope_intersecting(envelope(seg, cfg.collinear_tol)) {
+            let (from, to) = kept_of[entry.data];
+            for other in unique[from..to].iter().filter(|k| k.layer_low == seg.layer_low) {
+                if let Some((stretch, distance)) = shared_stretch(seg, other, cfg.cos_tol) {
+                    if distance <= cfg.collinear_tol {
+                        covered.push(stretch);
+                    }
+                }
+            }
+        }
+        let first = unique.len();
+        push_uncovered(seg, covered, &mut unique);
+        kept_of[idx] = (first, unique.len());
     }
     unique
 }
@@ -406,7 +457,6 @@ fn evaluate_relations(
 
     for (i, u) in unique.iter().enumerate() {
         let acc = by_layer.entry(u.layer.clone()).or_default();
-        acc.unique_count += 1;
         acc.unique_len += u.len;
 
         if let Some([min_gap, max_gap]) = cfg.parallel_gap {
@@ -518,6 +568,7 @@ fn summarize_relations_output(
     mut by_layer: BTreeMap<String, LayerAccum>,
 ) -> Value {
     let unique = deduplicate_collinear(main_segs, cfg);
+    count_lines(&unique, cfg, &mut by_layer);
     evaluate_relations(&unique, against_segs, cfg, &mut by_layer);
 
     let mut total = LayerAccum::default();
@@ -586,6 +637,102 @@ mod tests {
             y2: b[1],
             length: (b[0] - a[0]).hypot(b[1] - a[1]),
         }
+    }
+
+    /// Relations of lines `[x1, y1, x2, y2]` on one layer.
+    fn relate(lines: &[[f64; 4]]) -> Value {
+        let ends = lines.iter().map(|l| ([l[0], l[1]], [l[2], l[3]]));
+        let flat: Vec<_> = ends.map(|(a, b)| mock_flat(1, "MAIN", a, b)).collect();
+        let cfg = RelationsCfg {
+            target_layers: HashSet::new(),
+            against_layers: HashSet::new(),
+            bbox: None,
+            parallel_gap: None,
+            max_cap_len: 0.0,
+            collinear_tol: 1e-3,
+            cos_tol: 2.0_f64.to_radians().cos(),
+            against_max_gap: 20.0,
+            same_layer_only: false,
+        };
+        let mut by_layer = BTreeMap::new();
+        let main = collect_seg_vecs(&flat, None, 0.0, Some(&mut by_layer));
+        summarize_relations_output(&main, &[], &cfg, by_layer)
+    }
+
+    fn metric(result: &Value, key: &str) -> f64 {
+        result[key].as_f64().unwrap()
+    }
+
+    fn reversed(line: [f64; 4]) -> [f64; 4] {
+        [line[2], line[3], line[0], line[1]]
+    }
+
+    /// Every order the lines can be drawn in.
+    fn orders(lines: &[[f64; 4]]) -> Vec<Vec<[f64; 4]>> {
+        if lines.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut all = Vec::new();
+        for first in 0..lines.len() {
+            let mut rest = lines.to_vec();
+            let head = rest.remove(first);
+            all.extend(orders(&rest).into_iter().map(|tail| [vec![head], tail].concat()));
+        }
+        all
+    }
+
+    #[test]
+    fn unique_length_does_not_depend_on_how_the_lines_were_drawn() {
+        let near_start = vec![[0.0, 0.0, 1000.0, 0.0], [0.0, 0.0, 10.0, 0.0005]];
+        let gap = vec![[0.0, 0.0, 500.0, 0.0], [500.0009, 0.0, 1000.0, 0.0]];
+        let chain: Vec<_> = [0.0, 0.0009, 0.0018, 0.0027, 0.0036]
+            .map(|y| [0.0, y, 1000.0, y])
+            .to_vec();
+        // Drawn twice, drawn again in part, and one that starts on the line and goes on.
+        let redrawn = vec![
+            [0.0, 0.0, 600.0, 0.0],
+            [0.0, 0.0, 600.0, 0.0],
+            [100.0, 0.0, 200.0, 0.0],
+            [400.0, 0.0, 1000.0, 0.0],
+        ];
+        // The second line leaves the tolerance only after the first one has ended.
+        let drifting = vec![[0.0, 0.0, 1000.0, 0.0], [900.0, 0.0, 1500.0, 0.003]];
+        let steep = redrawn.iter().map(|l| [l[0] * 0.6, l[0] * -0.8, l[2] * 0.6, l[2] * -0.8]);
+        for (name, lines, unique_len, unique_count) in [
+            ("near_start", near_start, 1000.0, 1),
+            ("gap", gap, 999.9991, 1),
+            // Neighbours are within the tolerance, every second line is not.
+            ("chain", chain, 3000.0, 3),
+            ("steep", steep.collect(), 1000.0, 1),
+            ("redrawn", redrawn, 1000.0, 1),
+            ("drifting", drifting, 1500.0, 2),
+        ] {
+            let expected = relate(&lines);
+            assert!((metric(&expected, "unique_len") - unique_len).abs() < 1e-6, "{name}: {expected}");
+            assert_eq!(expected["unique_count"], json!(unique_count), "{name}: {expected}");
+            for (turn, mut drawn) in orders(&lines).into_iter().enumerate() {
+                for (i, line) in drawn.iter_mut().enumerate() {
+                    if (turn >> i) & 1 == 1 {
+                        *line = reversed(*line);
+                    }
+                }
+                let got = relate(&drawn);
+                for key in ["unique_len", "unique_count"] {
+                    assert_eq!(got[key], expected[key], "{name}, {key}: {drawn:?}");
+                }
+                assert!(metric(&got, "unique_len") <= metric(&got, "main_len") + 1e-9, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn lines_that_only_cross_or_run_apart_are_all_kept() {
+        let crossing = relate(&[[0.0, -5.0, 1000.0, 5.0], [0.0, 5.0, 1000.0, -5.0]]);
+        assert_eq!(metric(&crossing, "collinear_dup_len"), 0.0, "{crossing}");
+        assert_eq!(crossing["unique_count"], json!(2));
+        let apart = relate(&[[0.0, 0.0, 500.0, 0.0], [500.002, 0.0, 900.0, 0.0]]);
+        assert_eq!(metric(&apart, "collinear_dup_len"), 0.0, "{apart}");
+        assert_eq!(apart["unique_count"], json!(2));
     }
 
     #[test]
