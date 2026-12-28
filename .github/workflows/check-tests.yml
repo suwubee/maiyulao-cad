@@ -1,0 +1,35 @@
+name: How large is a PDF underlay
+on:
+  push:
+    branches: ["check/underlay-size"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: |
+          echo "=== start"
+          mkdir /tmp/src && cd /tmp/src
+          for r in LibreDWG/libredwg mozman/ezdxf DomCR/ACadSharp haplokuon/netDxf qcad/qcad; do timeout 300 git clone -q --depth 1 "https://github.com/$r" "$(basename $r)" 2>/dev/null || echo "no $r"; done
+          echo "--- underlays in public DXF files"
+          python3 "$GITHUB_WORKSPACE/check/evidence.py" /tmp/src/libredwg /tmp/src/ezdxf /tmp/src/ACadSharp /tmp/src/netDxf /tmp/src/qcad 2>&1 | cut -c1-1000 | head -80
+          echo "--- PDF files next to them"
+          find /tmp/src -iname '*.pdf' -size -5000k | head -30 | while read -r f; do echo "$f $(grep -a -o -m1 'MediaBox *\[[^]]*\]' "$f" | head -1)"; done
+          echo "--- what the program says about the samples"
+          cd "$GITHUB_WORKSPACE/rust/cadpeek_rs"
+          cargo build -q --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
+          T=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
+          python3 "$GITHUB_WORKSPACE/check/probe.py" $T/debug/maiyulao-cad "$GITHUB_WORKSPACE" 2>&1 | cut -c1-1600
+          echo "=== end"
