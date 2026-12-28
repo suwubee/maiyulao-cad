@@ -59,6 +59,7 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_SHX_CACHE_MB", legacy_alias: None, description: "SHX font registry cache budget in MiB (the newest registry is always kept)" },
     EnvVarSpec { primary: "MAIYULAO_MAX_DWG_DECOMPRESSED_MB", legacy_alias: Some("CADPEEK_MAX_DWG_DECOMPRESSED_MB"), description: "DWG decompression ceiling in MiB" },
     EnvVarSpec { primary: "MAIYULAO_TRACE_JSONL", legacy_alias: Some("CADPEEK_TRACE_JSONL"), description: "Optional JSONL path for structured runtime traces" },
+    EnvVarSpec { primary: "MAIYULAO_TRACE_COMPLETE", legacy_alias: None, description: "Record every entity event in the JSONL trace, not only the first ones of each stage, when 1/true/yes/on" },
     EnvVarSpec { primary: "MAIYULAO_MEASURE_CACHE_DIR", legacy_alias: Some("CADPEEK_MEASURE_CACHE_DIR"), description: "Opt-in disk directory for CLI measure cache" },
     EnvVarSpec { primary: "MAIYULAO_PDF_OCG", legacy_alias: Some("CADPEEK_PDF_OCG"), description: "Override PDF Optional Content Group (OCG) layer export" },
     EnvVarSpec { primary: "MAIYULAO_BATCH_THREADS", legacy_alias: Some("CADPEEK_BATCH_THREADS"), description: "Dedicated Rayon batch thread pool size" },
@@ -113,6 +114,7 @@ pub struct RuntimeConfig {
     pub shx_cache_mb: usize,
     pub max_dwg_decompressed_mb: usize,
     pub trace_jsonl: Option<String>,
+    pub trace_complete: bool,
     pub measure_cache_dir: Option<OsString>,
     pub pdf_ocg: Option<OsString>,
     pub batch_threads: Option<usize>,
@@ -275,6 +277,7 @@ impl RuntimeConfig {
             shx_cache_mb: env.usize_opt("MAIYULAO_SHX_CACHE_MB", None).unwrap_or(DEFAULT_SHX_CACHE_MB),
             max_dwg_decompressed_mb: env.usize_opt("MAIYULAO_MAX_DWG_DECOMPRESSED_MB", Some("CADPEEK_MAX_DWG_DECOMPRESSED_MB")).unwrap_or(DEFAULT_MAX_DWG_DECOMPRESSED_MB),
             trace_jsonl: env.text("MAIYULAO_TRACE_JSONL", Some("CADPEEK_TRACE_JSONL")).filter(|v| !v.trim().is_empty()),
+            trace_complete: env.flag("MAIYULAO_TRACE_COMPLETE"),
             measure_cache_dir: env.os("MAIYULAO_MEASURE_CACHE_DIR", Some("CADPEEK_MEASURE_CACHE_DIR")).filter(|v| !v.is_empty()),
             pdf_ocg: env.os("MAIYULAO_PDF_OCG", Some("CADPEEK_PDF_OCG")),
             batch_threads: env.usize_opt("MAIYULAO_BATCH_THREADS", Some("CADPEEK_BATCH_THREADS")),
@@ -368,7 +371,7 @@ impl RuntimeConfig {
     }
 
     /// Collect sorted runtime environment pairs for CLI measure disk-cache key fingerprinting,
-    /// excluding trace output paths so enabling tracing never invalidates cached measurements.
+    /// excluding the trace settings so enabling tracing never invalidates cached measurements.
     pub fn fingerprint_env_vars() -> Vec<(OsString, OsString)> {
         let mut settings: Vec<_> = std::env::vars_os()
             .filter(|(k, _)| {
@@ -378,6 +381,7 @@ impl RuntimeConfig {
                     || k == "RAYON_NUM_THREADS")
                     && k != "CADPEEK_TRACE_JSONL"
                     && k != "MAIYULAO_TRACE_JSONL"
+                    && k != "MAIYULAO_TRACE_COMPLETE"
             })
             .collect();
         settings.sort();

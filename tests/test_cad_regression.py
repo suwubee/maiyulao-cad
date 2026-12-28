@@ -191,6 +191,62 @@ def test_real_dwg_repeat_and_missing_file(tmp_path):
     )
 
 
+def test_a_trace_counts_only_when_it_is_complete(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "cli", lambda *args, **kwargs: {"complete": True})
+
+    def entity(stage, **detail):
+        detail = {"part": 0, "kind": "LINE", **detail}
+        data = {"stage": stage, "source": "a", "detail": detail}
+        return {"node": "trace.entity", "data": data}
+
+    output = {"handle": "1F", "lineage_id": "b"}
+    part = {
+        "part": 0,
+        "pdf": {"kind": "LINE", "spans": 1},
+        "outputs": [{"origin_kind": "LINE", **output}],
+    }
+    data = {"entities": [{"id": "a", "parts": [part]}]}
+    mark, returned = entity("pdf.mark"), entity("pdf.import", **output)
+    end = {"node": "trace.end", "data": {"ok": True}}
+    cut = {"ok": True, "trace_entity_suppressed_by_stage": {"pdf.mark": 1}}
+
+    def verify(*events):
+        trace = tmp_path / "model.jsonl"
+        trace.write_text("".join(json.dumps(e) + "\n" for e in events))
+        return suite.verify_trace(None, trace, data, None)
+
+    assert verify(mark, returned, end) == {"marks": 1, "imports": 1, "contributions": 0}
+    # An event that is missing for no stated reason is a finding, one that the program left
+    # out is a check that could not be made. Neither passes.
+    with pytest.raises(ValueError, match="identity mismatch"):
+        verify(returned, end)
+    with pytest.raises(ValueError, match=r"Incomplete trace.*: pdf\.mark 1$"):
+        verify(returned, {"node": "trace.end", "data": cut})
+
+
+def test_every_entity_of_a_larger_drawing_is_compared(tmp_path):
+    code = """for (const n of [256, 257]) {
+        const d = new cad.Drawing({ units: "mm" });
+        for (let i = 0; i < n; i++) d.line(0, i, 100, i);
+        d.save("lines" + n + ".dwg");
+        d.close();
+    }
+    return true;"""
+    binary = common.cad_bin()
+    audit.cli(binary, "eval", "--workspace", tmp_path, "--code", code)
+    files = {n: tmp_path / f"lines{n}.dwg" for n in (256, 257)}
+    out = tmp_path / "out"
+    cmd = [sys.executable, str(Path(suite.__file__)), "--bin", binary, "--fail-on-loss"]
+    subprocess.run([*cmd, "--out", out, *files.values()], check=True, timeout=300)
+    data = compare.load_run(out)
+    for count, path in files.items():
+        assert data[suite.digest(path)]["trace"] == {
+            "marks": count,
+            "imports": count,
+            "contributions": count,
+        }
+
+
 def test_report_does_not_extrapolate_one_control():
     row = {
         "id": "a",

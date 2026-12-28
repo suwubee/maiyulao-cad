@@ -34,7 +34,7 @@ Windows PowerShell 可用 `$env:MAIYULAO_TRACE_JSONL = "$PWD\session.jsonl"` 开
 
 `doctor --replay session.jsonl --trace-id REQUEST_ID --offset 0 --limit 1000 --json` 按请求查看。按 source 过滤时只返回匹配的图元事件。失败请求也可能有结束记录，检查每条的 outcome 和编辑事件的 published。complete 表示选中的请求都已结束。truncated 为真时，下一页 offset 增加本页 events 的实际条数。截断的 JSON 行、跳号和不支持的版本会报错。普通诊断计入 diagnostics_skipped，仍可在原始日志按 trace_id 与 seq 对照。
 
-回放按记录顺序展示操作和来源关系，不执行原脚本，也不会重建历史几何。整图 Model 长度统计用 measure.contribution 记录所选范围内每行的原始贡献和原因。用单体查询得到的 source_ref 过滤，length_before_xclip 是裁剪和单位换算前的长度。面积和布局算量未逐条记录。编辑的输入和输出用 revision_id 和 transition 配对。日志单文件上限 1 GiB，回放最多读取十万次请求、单行 64 KiB，每页最多 1000 条和 8 MiB 输入记录。长任务请在请求之间轮换日志，保留原图和成果文件。
+回放按记录顺序展示操作和来源关系，不执行原脚本，也不会重建历史几何。整图 Model 长度统计用 measure.contribution 记录所选范围内每行的原始贡献和原因。用单体查询得到的 source_ref 过滤，length_before_xclip 是裁剪和单位换算前的长度。面积和布局算量未逐条记录。编辑的输入和输出用 revision_id 和 transition 配对。每次请求的每个环节默认只记前 256 条图元事件，略去的条数写在 trace.end 的 trace_entity_suppressed_by_stage。需要逐条核对时同时设置 `MAIYULAO_TRACE_COMPLETE=1`，日志会随图元数增长。日志单文件上限 1 GiB，回放最多读取十万次请求、单行 64 KiB，每页最多 1000 条和 8 MiB 输入记录。长任务请在请求之间轮换日志，保留原图和成果文件。
 
 ## 批量定位与回归
 
