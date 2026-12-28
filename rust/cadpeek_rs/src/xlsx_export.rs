@@ -205,6 +205,87 @@ struct RowWriteContext<'a> {
     highlight_tokens: &'a BTreeSet<String>,
     styles: &'a mut StyleCache,
     col_widths: &'a mut [f64],
+    totals: &'a mut [ColumnTotal],
+}
+
+/// What the data rows of one column come to. A total is saved with this value next to its
+/// formula, because a reader that does not recalculate shows the saved value.
+#[derive(Clone, Default)]
+struct ColumnTotal {
+    filled: usize,
+    numbers: usize,
+    sum: f64,
+    min: f64,
+    max: f64,
+    /// A formula was written without its result: only the spreadsheet can work out the total.
+    unknown: bool,
+}
+
+impl ColumnTotal {
+    /// Take in a cell the way `write_single_cell` writes it.
+    fn add(&mut self, cell: &Value) {
+        if let Some(n) = cell.as_f64() {
+            self.min = if self.numbers == 0 { n } else { self.min.min(n) };
+            self.max = if self.numbers == 0 { n } else { self.max.max(n) };
+            self.sum += n;
+            self.numbers += 1;
+            self.filled += 1;
+            return;
+        }
+        match cell {
+            Value::Null => {}
+            Value::String(s) if s.trim_start().starts_with('=') => self.add_formula(None),
+            Value::String(s) => self.filled += usize::from(!s.is_empty()),
+            Value::Object(obj) => self.add_structured(obj),
+            _ => self.filled += 1,
+        }
+    }
+
+    fn add_structured(&mut self, obj: &Map<String, Value>) {
+        let formula = obj.get("f").or_else(|| obj.get("formula"));
+        if formula.is_some_and(Value::is_string) {
+            return self.add_formula(obj.get("v"));
+        }
+        let text = obj.get("text").filter(|t| t.is_string());
+        match text.or_else(|| obj.get("v")).or_else(|| obj.get("text")) {
+            Some(Value::String(s)) => self.filled += usize::from(!s.is_empty()),
+            Some(other) => self.add(other),
+            None => {}
+        }
+    }
+
+    fn add_formula(&mut self, result: Option<&Value>) {
+        match result {
+            Some(known @ (Value::Number(_) | Value::Bool(_))) => self.add(known),
+            _ => {
+                self.filled += 1;
+                self.unknown = true;
+            }
+        }
+    }
+
+    /// The value the spreadsheet gets for `excel_fn` over the column, or null when a cell it
+    /// depends on is not known here.
+    fn result(&self, excel_fn: &str) -> Value {
+        if excel_fn == "COUNTA" {
+            return json!(self.filled);
+        }
+        if self.unknown {
+            return Value::Null;
+        }
+        let value = match excel_fn {
+            "SUM" => self.sum,
+            "AVERAGE" if self.numbers == 0 => return json!("#DIV/0!"),
+            "AVERAGE" => self.sum / self.numbers as f64,
+            "MIN" => self.min,
+            "MAX" => self.max,
+            _ => return Value::Null,
+        };
+        if value.fract() == 0.0 && value.abs() < 1e15 {
+            return json!(value as i64);
+        }
+        json!(value)
+    }
 }
 
 struct CellWriterState<'a> {
@@ -701,6 +782,7 @@ fn write_sheet_body_rows(
     let data_start_1based = row_cursor + 1;
     let mut highlighted_rows = 0usize;
     let mut formula_cells = 0usize;
+    let mut totals = vec![ColumnTotal::default(); opts.headers.len()];
     for row_val in rows {
         crate::cache_version::check_cancelled_typed()?;
         let mut ctx = RowWriteContext {
@@ -712,6 +794,7 @@ fn write_sheet_body_rows(
             highlight_tokens: opts.highlight_tokens,
             styles,
             col_widths,
+            totals: &mut totals,
         };
         let (hi, formulas) = write_sheet_row(worksheet, row_val, &mut ctx)?;
         if hi {
@@ -732,6 +815,7 @@ fn write_sheet_body_rows(
             highlight_tokens: opts.highlight_tokens,
             styles,
             col_widths,
+            totals: &mut totals,
         };
         formula_cells += write_auto_total_row(
             worksheet,
@@ -753,6 +837,7 @@ fn write_sheet_body_rows(
                 highlight_tokens: opts.highlight_tokens,
                 styles,
                 col_widths,
+                totals: &mut totals,
             };
             let (hi, formulas) = write_sheet_row(worksheet, srow, &mut ctx)?;
             if hi {
@@ -1000,6 +1085,9 @@ fn write_sheet_row(
             col_lookup: ctx.col_lookup,
         };
         let est_width = write_single_cell(worksheet, &effective, &cctx, &mut state)?;
+        if matches!(ctx.role, CellRole::Data) {
+            ctx.totals[col_idx].add(&effective);
+        }
         if est_width > ctx.col_widths[col_idx] {
             ctx.col_widths[col_idx] = est_width;
         }
@@ -1263,7 +1351,10 @@ fn write_auto_total_row(
             let col_letter = excel_col_name(col_idx as u16);
             match h.total.as_deref().map(str::trim) {
                 None => Value::Null,
-                Some(spec) => build_total_cell_value(spec, &col_letter, data_start_1based, data_end_1based),
+                Some(spec) => {
+                    let data_rows = data_end_1based.map(|end| (data_start_1based, end));
+                    build_total_cell_value(spec, &col_letter, data_rows, &ctx.totals[col_idx])
+                }
             }
         })
         .collect();
@@ -1275,8 +1366,8 @@ fn write_auto_total_row(
 fn build_total_cell_value(
     spec: &str,
     col_letter: &str,
-    start_row: u32,
-    end_row: Option<u32>,
+    data_rows: Option<(u32, u32)>,
+    total: &ColumnTotal,
 ) -> Value {
     let fn_name = match spec.to_ascii_lowercase().as_str() {
         "sum" => Some("SUM"),
@@ -1287,8 +1378,11 @@ fn build_total_cell_value(
         _ => None,
     };
     if let Some(excel_fn) = fn_name {
-        return match end_row {
-            Some(end) => json!(format!("={excel_fn}({col_letter}{start_row}:{col_letter}{end})")),
+        return match data_rows {
+            Some((start, end)) => json!({
+                "f": format!("={excel_fn}({col_letter}{start}:{col_letter}{end})"),
+                "v": total.result(excel_fn),
+            }),
             None if matches!(excel_fn, "SUM" | "COUNTA") => json!(0),
             None => Value::Null,
         };
@@ -1716,6 +1810,52 @@ mod tests {
         export_xlsx_spec(&out, &spec, |_| unreachable!()).unwrap();
         let sheet_xml = read_zip_entry(&out, "xl/worksheets/sheet1.xml");
         assert!(!sheet_xml.contains("SUM("));
+    }
+
+    #[test]
+    fn totals_are_saved_with_the_value_their_formula_gives() {
+        let tmp = tempdir().unwrap();
+        let out = tmp.path().join("totals.xlsx");
+        let header = |label: &str, total: &str| json!({ "label": label, "total": total });
+        let spec = json!({
+            "sheets": [{
+                "name": "Totals",
+                "headers": [
+                    header("Sum", "sum"), header("Zero", "sum"), header("Avg", "avg"),
+                    header("Min", "min"), header("Max", "max"), header("Count", "count"),
+                    header("Known", "sum"), header("Unknown", "sum"), header("No numbers", "avg"),
+                    { "label": "Per row", "row_formula": "{Sum} * 2", "total": "sum" },
+                    { "label": "Filled", "row_formula": "{Sum} * 2", "total": "count" }
+                ],
+                "rows": [
+                    [1.5, 0, 2, -4, -4, "a", { "f": "=A2*2", "v": 3 }, "=A2", "n/a"],
+                    [2.25, 0, 5, { "v": -7.5 }, { "v": -7.5 }, "", 4, 1, true],
+                    ["text", 0, null, null, null, { "text": "b" }, true, 1, null]
+                ]
+            }]
+        });
+        export_xlsx_spec(&out, &spec, |_| unreachable!()).unwrap();
+
+        let xml = read_zip_entry(&out, "xl/worksheets/sheet1.xml");
+        let mut wb: Xlsx<_> = open_workbook(&out).unwrap();
+        let range = wb.worksheet_range("Totals").unwrap();
+        for (col, formula, value) in [
+            (0, "SUM(A2:A4)", 3.75),
+            (1, "SUM(B2:B4)", 0.0),
+            (2, "AVERAGE(C2:C4)", 3.5),
+            (3, "MIN(D2:D4)", -7.5),
+            (4, "MAX(E2:E4)", -4.0),
+            (5, "COUNTA(F2:F4)", 2.0),
+            (6, "SUM(G2:G4)", 7.0),
+            (10, "COUNTA(K2:K4)", 3.0),
+        ] {
+            assert!(xml.contains(&format!("<f>{formula}</f>")), "{formula}: {xml}");
+            assert_eq!(range.get((4, col)), Some(&Data::Float(value)), "{formula}: {xml}");
+        }
+        assert!(xml.contains("<f>AVERAGE(I2:I4)</f><v>#DIV/0!</v>"), "{xml}");
+        // A cell formula without a result leaves the total to the spreadsheet, as before.
+        assert!(xml.contains("<f>SUM(H2:H4)</f><v>0</v>"), "{xml}");
+        assert!(xml.contains("<f>SUM(J2:J4)</f><v>0</v>"), "{xml}");
     }
 
     #[test]
