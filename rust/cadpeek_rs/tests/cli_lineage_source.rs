@@ -303,7 +303,18 @@ fn trace_nested_placement_from_model_through_pdf_and_replay_without_writing() {
     );
     assert_eq!(failed["error_code"], "STALE_SOURCE");
     traced(&["measure", "in.dwg", "--layout", "Model"], true);
+    let shared = format!("instance:{}", rows[0]["lineage_id"].as_str().unwrap());
+    traced(&["measure", "in.dwg", "--source", &shared], false);
     let before = std::fs::read(&log).unwrap();
+    // The lineage belongs to both placements: only the request that took it for one is found.
+    let wrong = traced(&["doctor", "--replay", "run.jsonl", "--source", &shared], true);
+    assert_eq!(wrong["total"], 1, "{wrong}");
+    assert_eq!(wrong["events"][0]["outcome"], false);
+    let other = format!("instance:{}", rows[1]["instance"].as_str().unwrap());
+    let other = traced(&["doctor", "--replay", "run.jsonl", "--source", &other], true);
+    let stages = other["events"].as_array().unwrap().iter();
+    assert!(stages.clone().any(|e| e["data"]["stage"] == "pdf.import"), "{other}");
+    assert!(stages.clone().all(|e| e["data"]["stage"] != "measure.source"), "{other}");
     let inner = rows[0]["placements"][1]["lineage_id"].as_str().unwrap();
     let parents = traced(
         &["doctor", "--replay", "run.jsonl", "--source", inner],
@@ -326,7 +337,7 @@ fn trace_nested_placement_from_model_through_pdf_and_replay_without_writing() {
         .iter()
         .any(|e| e["data"]["stage"] == "measure.contribution"
             && e["data"]["detail"]["length_before_xclip"] == m["length_xy"]));
-    let events = traced(&["doctor", "--replay", "run.jsonl", "--source", id], true);
+    let events = traced(&["doctor", "--replay", "run.jsonl", "--source", &src], true);
     assert_eq!(events["complete"], true);
     for stage in [
         "measure.source",

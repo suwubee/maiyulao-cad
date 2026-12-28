@@ -36,6 +36,7 @@ pub fn run(
                 stage,
                 id,
                 json!({
+                    "selector":if instance.is_some() { "instance" } else { "native" },
                     "ok":result.is_ok(),"error_code":result.as_ref().err().map(|e|e.classify().code),
                     "handle":entity["handle_hex"], "kind":entity["etype"],
                     "source_document_id":entity["source_document_id"],
