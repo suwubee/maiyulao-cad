@@ -1,7 +1,7 @@
-name: Takeoff numbers
+name: Takeoff numbers and ellipses
 on:
   push:
-    branches: ["check/takeoff-numbers"]
+    branches: ["check/takeoff-more"]
 permissions:
   contents: read
 jobs:
@@ -34,9 +34,9 @@ jobs:
           cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli > a.txt 2>&1 || true
           cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
           grep -hE "^error|^warning: unused|panicked|Summary|FAIL" -A6 a.txt b.txt | grep -vE "^--$" | cut -c1-300 | tail -90
-          grep -hE "PASS.*(totals|segment_relations|unique_length|reference_line|faces_pair|lines_that_only|without_blocks)" a.txt | sort -u | cut -c1-160
+          grep -hE "PASS.*(totals|segment_relations|unique_length|reference_line|faces_pair|lines_that_only|without_blocks|long_line_cut|decompiled_ellipses|mirrored_ellipse|complete_trace)" a.txt | sort -u | cut -c1-160
           echo "--- clippy on the changed files"
-          RUSTFLAGS= cargo clippy -q --locked -p maiyulao-cad --no-default-features --features cli --all-targets 2>&1 | grep -E "xlsx_export.rs|segment_relations.rs|qto_geometry.rs" -B6 | head -60
+          RUSTFLAGS= cargo clippy -q --locked -p maiyulao-cad --no-default-features --features cli --all-targets 2>&1 | grep -E "xlsx_export.rs|segment_relations.rs|qto_geometry.rs|decompiler_ext.rs|decompile_ellipse.rs" -B6 | head -60
           T=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
           cargo build -q --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
           cp $T/debug/maiyulao-cad /tmp/new
@@ -49,5 +49,7 @@ jobs:
             bash /tmp/check/workbook.sh /tmp/$v
             echo "--- segment relations, $v"
             python3 /tmp/check/relations.py /tmp/$v
+            echo "--- ellipse and bbox, $v"
+            python3 /tmp/check/ellipse.py /tmp/$v
           done
           echo "=== end"
