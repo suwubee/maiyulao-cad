@@ -304,6 +304,19 @@ fn js_opts(opts: &Value, stroke: &str) -> String {
     }
 }
 
+/// The part of an ellipse that `d.ellipse` draws, as options. A whole ellipse is the default.
+/// The parameters of an arc keep every digit: how nearly it closes is part of its shape.
+fn ellipse_range_js(start: f64, end: f64) -> Option<String> {
+    let sweep = cad_kernel::transform::positive_sweep(start, end)?;
+    if sweep >= std::f64::consts::TAU {
+        return Some(String::new());
+    }
+    // A drawing may store the end a turn back, before the start; `d.ellipse` wants it after.
+    let end = if end > start && end - start <= std::f64::consts::TAU { end } else { start + sweep };
+    let js = |v: f64| if v == 0.0 { "0".to_owned() } else { v.to_string() };
+    Some(format!(", startParamRad: {}, endParamRad: {}", js(start), js(end)))
+}
+
 /// An ELLIPSE keeps its center and major axis in WCS, but a mirrored -Z normal
 /// runs its parameters clockwise in plan view: the point at `t` is the +Z
 /// point at `-t`. Such an ellipse is written as the +Z one over `[-end, -start]`.
@@ -328,8 +341,7 @@ fn emit_ellipse(
     if ratio <= 0.0 || ratio > 1.0 {
         return Err(invalid);
     }
-    let sp = quantize_for_fmt(start).ok_or(invalid)?;
-    let ep = quantize_for_fmt(end).ok_or(invalid)?;
+    let range = ellipse_range_js(start, end).ok_or(invalid)?;
     let rec = json!({
         "handle": handle,
         "type": "ellipse",
@@ -341,12 +353,10 @@ fn emit_ellipse(
         "end_parameter": end,
     });
     let line = format!(
-        "{}.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {}{}{} }});",
+        "{}.ellipse({center}, {major}, {}, {{ layer: {}{range}{}{} }});",
         style.target,
         fmt_num(ratio),
         js_str(safe_layer),
-        fmt_num(sp),
-        fmt_num(ep),
         Appearance::new(&el.common, style.color).js(),
         style.stroke
     );
