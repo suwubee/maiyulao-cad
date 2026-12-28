@@ -1,0 +1,31 @@
+name: underlay compile
+on:
+  push:
+    branches: ["check/underlay-compile"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: --cap-lints=warn
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - run: echo "CARGO_TERM_COLOR=never" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@nextest
+      - name: Tests
+        run: |
+          cp -r check /tmp/check
+          pip install -q ezdxf pikepdf Pillow numpy > pip.txt 2>&1 || tail -5 pip.txt
+          sudo apt-get install -y -q poppler-utils > apt.txt 2>&1 || tail -3 apt.txt
+          echo "=== start"
+          cd rust/cadpeek_rs
+          cargo build -q --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
+          T=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
+          cp $T/debug/maiyulao-cad /tmp/new
+          cd ../..
+          python3 /tmp/check/direct.py /tmp/new
+          echo "=== end"
