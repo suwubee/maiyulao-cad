@@ -1,0 +1,50 @@
+name: Tests of the table dictionary comparison
+on:
+  push:
+    branches: ["check/table-roundtrip-dictionaries"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: --cap-lints=warn
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: |
+          pip install -q pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml ruff > pip.txt 2>&1 || tail -5 pip.txt
+          W=$(mktemp -d); curl -sfL -o "$W/in.dwg" https://raw.githubusercontent.com/DomCR/ACadSharp/master/samples/sample_AC1027.dwg
+          curl -sfL -o "$W/base.dxf" https://raw.githubusercontent.com/DomCR/ACadSharp/master/samples/sample_AC1027_ascii.dxf
+          echo "=== start"
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 2>&1 | tail -8
+          echo "--- python tests with the fix"
+          python3 -m pytest -q tests/test_four_dim_gate.py 2>&1 | tail -15
+          echo "--- the sample's own DXF, records above the DWG moved by one"
+          python3 check/shifted.py "$W/base.dxf" 2>&1 | tail -12
+          echo "--- python tests on the old script"
+          git show HEAD~2:scripts/eval/four_dim_metrics.py > scripts/eval/four_dim_metrics.py
+          git diff --stat | tail -2
+          python3 -m pytest -q tests/test_four_dim_gate.py 2>&1 | grep -E "^E |passed|failed|FAILED" | cut -c1-260 | tail -12
+          git checkout -q HEAD -- scripts
+          ruff check --select F,E9 scripts/eval/four_dim_metrics.py tests/test_four_dim_gate.py | tail -5
+          cd rust/cadpeek_rs
+          echo "--- exact moves"
+          cargo nextest run --locked --no-fail-fast -p maiyulao-cad --no-default-features --features cli -E 'test(802)' > a.txt 2>&1 || true
+          grep -hE "^error|panicked|Summary|FAIL|PASS|left:|right:" -A4 a.txt | cut -c1-240 | tail -40
+          echo "--- clippy"
+          cargo clippy --locked -p maiyulao-cad --no-default-features --features cli --test cli_edit_dwg_coordinates > c.txt 2>&1 || true
+          grep -nE "cli_edit_dwg_coordinates.rs" -B4 -A6 c.txt | cut -c1-200 | head -40
+          tail -2 c.txt | cut -c1-200
+          cargo fmt --version >/dev/null 2>&1 && rustfmt --edition 2021 --check tests/cli_edit_dwg_coordinates.rs | head -30
+          echo "=== end"
