@@ -862,10 +862,88 @@ pub fn build_var_width_quads(
         .collect()
 }
 
+/// True if the ring turns one way only and once, so that it cannot cover anything twice.
+fn is_convex(ring: &[[f64; 2]]) -> bool {
+    let n = ring.len();
+    let (mut turned, mut last) = (0.0_f64, 0.0_f64);
+    for i in 0..n {
+        let (a, b, c) = (ring[i], ring[(i + 1) % n], ring[(i + 2) % n]);
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        let angle = (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]);
+        if angle * last < 0.0 {
+            return false;
+        }
+        if angle != 0.0 {
+            last = angle;
+        }
+        turned += angle;
+    }
+    turned.abs() < 1.5 * std::f64::consts::TAU
+}
+
+/// Loops for a HATCH, which is filled by the even-odd rule, that cover what `loops` cover by the
+/// nonzero winding rule. Loops that both rules fill alike are returned as they are.
+pub fn even_odd_loops_of_nonzero(loops: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>> {
+    use i_overlay::core::fill_rule::FillRule;
+    use i_overlay::float::simplify::SimplifyShape;
+
+    const MAX_ABS_COORD: f64 = 1e12;
+    let usable = |p: &[f64; 2]| p[0].abs() <= MAX_ABS_COORD && p[1].abs() <= MAX_ABS_COORD;
+    let simple = matches!(loops.as_slice(), [ring] if is_convex(ring));
+    if simple || !loops.iter().flatten().all(usable) {
+        return loops;
+    }
+    // Holes run against their outer ring, so the signed areas add up to the covered one.
+    let area = |shapes: &[Vec<Vec<[f64; 2]>>]| {
+        shapes.iter().flatten().map(|ring| cad_kernel::contour_signed_area(ring)).sum::<f64>().abs()
+    };
+    let covered = loops.simplify_shape_as::<i64>(FillRule::NonZero);
+    let even_odd = loops.simplify_shape_as::<i64>(FillRule::EvenOdd);
+    let all = area(&covered);
+    if all - area(&even_odd) <= all * 1e-9 {
+        return loops;
+    }
+    covered.into_iter().flatten().filter(|ring| ring.len() >= 3).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use acadrust::entities::{TableCell, TableRow};
+
+    #[test]
+    fn nonzero_loops_become_even_odd_ones_only_where_the_rules_differ() {
+        let rect = |x: f64, y: f64, w: f64, h: f64| vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        let turned = |mut ring: Vec<[f64; 2]>| {
+            ring.reverse();
+            ring
+        };
+        let area = |loops: &[Vec<[f64; 2]>]| loops.iter().map(|l| cad_kernel::contour_signed_area(l)).sum::<f64>().abs();
+        let outer = rect(0.0, 0.0, 30.0, 20.0);
+        for same in [
+            vec![outer.clone()],
+            vec![outer.clone(), turned(rect(5.0, 5.0, 10.0, 10.0))],
+            vec![rect(0.0, 0.0, 10.0, 10.0), rect(10.0, 0.0, 10.0, 10.0), rect(50.0, 0.0, 10.0, 10.0)],
+            vec![vec![[0.0, 0.0], [20.0, 0.0], [20.0, 5.0], [5.0, 5.0], [5.0, 20.0], [0.0, 20.0]]],
+        ] {
+            assert_eq!(even_odd_loops_of_nonzero(same.clone()), same);
+        }
+        let filled = even_odd_loops_of_nonzero(vec![outer.clone(), rect(5.0, 5.0, 10.0, 10.0)]);
+        assert_eq!((filled.len(), area(&filled).round()), (1, 600.0), "{filled:?}");
+        // A hole stays where the loops do not cover it, next to one that they cover twice.
+        let loops = vec![outer, rect(2.0, 2.0, 5.0, 5.0), turned(rect(12.0, 5.0, 10.0, 10.0))];
+        let filled = even_odd_loops_of_nonzero(loops);
+        assert_eq!((filled.len(), area(&filled).round()), (2, 500.0), "{filled:?}");
+        // One ring that crosses itself: a star with five points, drawn in one go.
+        let star: Vec<[f64; 2]> = (0..5_i32)
+            .map(|i| (f64::from(i) * 0.4 * std::f64::consts::TAU).sin_cos())
+            .map(|(x, y)| [10.0 * x, 10.0 * y])
+            .collect();
+        let filled = even_odd_loops_of_nonzero(vec![star]);
+        assert_eq!((filled.len(), filled[0].len()), (1, 10), "{filled:?}");
+        let broken = vec![vec![[0.0, 0.0], [f64::NAN, 1.0], [2.0, 2.0]], rect(0.0, 0.0, 1.0, 1.0)];
+        assert_eq!(even_odd_loops_of_nonzero(broken).len(), 2);
+    }
 
     #[test]
     fn test_merged_table_layout_synthesizes_fallback_columns_when_empty() {

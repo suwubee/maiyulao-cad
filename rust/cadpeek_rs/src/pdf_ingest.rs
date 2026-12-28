@@ -36,7 +36,7 @@ use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::hayro_syntax::Pdf;
 use hayro_interpret::kurbo::{self, Affine, BezPath, Cap, PathEl, Point, Rect, Shape};
 use hayro_interpret::{
-    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask,
 };
 use rayon::prelude::*;
@@ -972,10 +972,19 @@ fn affine_mean_scale(aff: Affine) -> f64 {
     0.5 * (a.hypot(b) + c.hypot(d))
 }
 
+/// The rule by which a path is filled, if it is.
+fn fill_rule(mode: &DrawMode) -> Option<FillRule> {
+    match mode {
+        DrawMode::Fill(rule) | DrawMode::FillAndStroke(rule, _) => Some(*rule),
+        DrawMode::Stroke(_) | DrawMode::Invisible => None,
+    }
+}
+
 struct SubpathCtx {
     transform: Affine,
     clip: Rect,
-    is_fill_only: bool,
+    /// The rule of a filled area, or `None` for a stroke.
+    fill: Option<FillRule>,
     is_white_fill: bool,
     page_area_mm2: f64,
     curve_mode: PdfCurveMode,
@@ -1089,7 +1098,7 @@ fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
 
 fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
     let subpaths = split_raw_and_transformed_subpaths(path, ctx.transform);
-    if ctx.is_fill_only {
+    if let Some(rule) = ctx.fill {
         let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
         for (raw_sp, sp) in subpaths {
             if sp.len() < 2 || zero_length_subpath_anchor(&raw_sp).is_some() {
@@ -1131,6 +1140,9 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
                     loops.push(pts);
                 }
             }
+        }
+        if rule == FillRule::NonZero {
+            loops = crate::hatch_table::even_odd_loops_of_nonzero(loops);
         }
         return if loops.is_empty() {
             Vec::new()
@@ -1245,6 +1257,7 @@ impl<'b> PdfVectorCollector<'b> {
         path: &BezPath,
         transform: Affine,
         clip: Rect,
+        fill: Option<FillRule>,
     ) -> Vec<Vec<[f64; 2]>> {
         let tr_bb = (transform * path.clone()).bounding_box();
         let is_full_page_sh = tr_bb.x0.is_finite()
@@ -1269,7 +1282,7 @@ impl<'b> PdfVectorCollector<'b> {
         let ctx = SubpathCtx {
             transform,
             clip,
-            is_fill_only: true,
+            fill,
             is_white_fill: false,
             page_area_mm2: self.page_area_mm2,
             curve_mode: self.curve_mode,
@@ -1332,7 +1345,8 @@ impl<'b> PdfVectorCollector<'b> {
         if matches!(draw_mode, DrawMode::Invisible) {
             return;
         }
-        let is_fill = matches!(draw_mode, DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _));
+        let fill = fill_rule(draw_mode);
+        let is_fill = fill.is_some();
         let clip = self.current_clip();
         match pat {
             hayro_interpret::pattern::Pattern::Shading(sp) => {
@@ -1348,7 +1362,7 @@ impl<'b> PdfVectorCollector<'b> {
                 if alpha == 0 {
                     return;
                 }
-                let loops = self.resolve_pattern_fill_loops(path, transform, clip);
+                let loops = self.resolve_pattern_fill_loops(path, transform, clip, fill);
                 if !loops.is_empty() {
                     self.push_geom(
                         RawGeom::GradientHatch { loops, spec },
@@ -1375,7 +1389,7 @@ impl<'b> PdfVectorCollector<'b> {
                     self.unsupported_patterns = self.unsupported_patterns.saturating_add(1);
                     return;
                 };
-                let loops = self.resolve_pattern_fill_loops(path, transform, clip);
+                let loops = self.resolve_pattern_fill_loops(path, transform, clip, fill);
                 if !loops.is_empty() {
                     self.push_or_fuse_pattern_hatch(loops, lines);
                 }
@@ -1417,11 +1431,11 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 return;
             }
         };
-        if matches!(draw_mode, DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _)) {
+        if let Some(rule) = fill_rule(draw_mode) {
             let ctx = SubpathCtx {
                 transform: props.transform,
                 clip,
-                is_fill_only: true,
+                fill: Some(rule),
                 is_white_fill: rgb.is_some_and(crate::pdf_guard::is_near_white_rgb),
                 page_area_mm2: self.page_area_mm2,
                 curve_mode: self.curve_mode,
@@ -1447,7 +1461,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let ctx = SubpathCtx {
                 transform: props.transform,
                 clip,
-                is_fill_only: false,
+                fill: None,
                 is_white_fill: false,
                 page_area_mm2: self.page_area_mm2,
                 curve_mode: self.curve_mode,
@@ -1477,7 +1491,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let ctx = SubpathCtx {
                 transform: Affine::IDENTITY,
                 clip: self.current_clip(),
-                is_fill_only: true,
+                fill: Some(clip_path.fill),
                 is_white_fill: false,
                 page_area_mm2: self.page_area_mm2,
                 curve_mode: self.curve_mode,
@@ -3971,6 +3985,51 @@ mod tests {
             }
         }
         assert!(saw_white_fill && saw_aci7_text && saw_clipped_line);
+    }
+
+    #[test]
+    fn a_filled_path_covers_what_its_rule_says() {
+        // A HATCH fills by the even-odd rule. All corners are whole points, so the middles of the
+        // squares of one point add up to the exact area.
+        let covered = |stream: &str| {
+            let out = import_source_page(stream, Default::default()).unwrap();
+            let loops: Vec<Vec<Vector3>> = out.doc.entities()
+                .filter_map(|e| match e { EntityType::Hatch(h) => Some(h), _ => None })
+                .flat_map(|h| &h.paths)
+                .flat_map(|p| &p.edges)
+                .filter_map(|e| match e { BoundaryEdge::Polyline(p) => Some(p.vertices.clone()), _ => None })
+                .collect();
+            let inside = |x: f64, y: f64| {
+                let crossings = loops.iter().flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)))
+                    .filter(|(a, b)| (a.y > y) != (b.y > y) && x < a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x));
+                crossings.count() % 2 == 1
+            };
+            (0..360 * 180_i32).filter(|i| {
+                let (x, y) = (f64::from(i % 360) + 0.5, f64::from(i / 360) + 0.5);
+                inside(x * PT_TO_MM, y * PT_TO_MM)
+            }).count()
+        };
+        let (outer, inner) = ("36 36 216 108 re", "108 54 72 72 re");
+        let turned = "108 54 m 108 126 l 180 126 l 180 54 l h";
+        let (all, holed) = (216 * 108, 216 * 108 - 72 * 72);
+        for (path, nonzero, even_odd) in [
+            (format!("{outer} {inner}"), all, holed),
+            (format!("{inner} {outer}"), all, holed),
+            (format!("{outer} {turned}"), holed, holed),
+            (outer.to_owned(), all, all),
+            // Mirrored, both turn the other way.
+            (format!("-1 0 0 1 360 0 cm {outer} {inner}"), all, holed),
+            // Three levels, the innermost one turned back.
+            (format!("{outer} {inner} 126 72 m 126 108 l 162 108 l 162 72 l h"), all, holed + 36 * 36),
+            // They cross, or they do not touch.
+            ("36 36 100 80 re 90 60 100 80 re".to_owned(), 16000 - 46 * 56, 16000 - 2 * 46 * 56),
+            ("36 36 72 108 re 180 36 72 108 re".to_owned(), 2 * 72 * 108, 2 * 72 * 108),
+        ] {
+            assert_eq!(covered(&format!("{path} f")), nonzero, "{path} f");
+            assert_eq!(covered(&format!("{path} f*")), even_odd, "{path} f*");
+            assert_eq!(covered(&format!("{path} B")), nonzero, "{path} B");
+            assert_eq!(covered(&format!("{path} B*")), even_odd, "{path} B*");
+        }
     }
 
     #[test]
