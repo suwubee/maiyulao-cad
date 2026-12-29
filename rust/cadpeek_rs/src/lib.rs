@@ -444,6 +444,7 @@ pub fn ensure_domain_hooks_registered() {
         cad_scene_ir::doc_loader::register_pdf_ingest_hook(
             crate::pdf_ingest::load_pdf_as_cad_document_scoped,
         );
+        cad_scene_ir::underlay::register_page_size_hook(crate::pdf_ingest::page_sizes_in);
         #[cfg(feature = "domain-packs")]
         {
             crate::decode_ctx::register_private_pua_decoder(

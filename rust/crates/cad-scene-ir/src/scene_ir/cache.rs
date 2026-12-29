@@ -46,6 +46,7 @@ pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
         + storage(&scene.entities) + storage(&scene.block_instances) + storage(&scene.viewport_rows)
         + storage(&scene.dim_samples) + strings(&scene.spline_errors) + strings(&scene.projection_errors)
         + strings(&scene.missing_shx_fonts)
+        + scene.page_sizes.iter().map(|sizes| sizes.estimated_bytes()).sum::<usize>()
         + (scene.entity_rtree.size() + scene.block_rtree.size()) * 96
         + scene.layers.states.capacity() * 64 + scene.layers.canonical_names.capacity() * 64;
     for e in &scene.entities {
@@ -295,6 +296,7 @@ pub(super) fn load_snapshot_with_hidden(
                 // Only this key's builder can insert. A concurrent clear/eviction
                 // removes the slot, in which case we fall through to a fresh load.
                 let hit = lock_scene_cache(cache).get_matching(&key, version);
+                let hit = hit.filter(|scene| scene.page_sizes_are_current());
                 if let Some(hit) = hit {
                     // A request answers with one identity: compare against the one it
                     // already recorded, or derive it once from the cached dependencies.

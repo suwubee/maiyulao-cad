@@ -1544,6 +1544,16 @@ pub struct CachedBlockBbox {
     pub subtree_inserts: usize,
 }
 
+/// Bounds of what an underlay shows after `place`, if they are known.
+fn underlay_bounds_2d(
+    e: &EntityType,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    place: &crate::transform::Mat4,
+) -> Option<(f64, f64, f64, f64)> {
+    let EntityType::Underlay(underlay) = e else { return None };
+    crate::underlay::bounds(underlay, xclip_index.map(|index| &index.page_sizes), place)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_block_bbox_rec(
     doc: &CadDocument,
@@ -1619,7 +1629,8 @@ pub fn compute_block_bbox_rec(
                 }
                 EntityType::AttributeDefinition(_) => None,
                 EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
-                _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: decode_ctx }),
+                _ => underlay_bounds_2d(e, xclip_index, &crate::transform::Mat4::IDENTITY)
+                    .or_else(|| entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: decode_ctx })),
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -1710,10 +1721,10 @@ pub fn insert_xclip_box_wcs(
 
 #[allow(clippy::too_many_arguments)]
 pub fn expand_insert_boxes_rec(
-    doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    source: TextSource<'_>,
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
     parent_layer: &str,
     parent_mat: cad_kernel::KernelMat2D,
     cos_a: f64,
@@ -1723,6 +1734,7 @@ pub fn expand_insert_boxes_rec(
     stack: &mut Vec<String>,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
+    let TextSource { doc, decode: decode_ctx } = source;
     if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
         return;
     }
@@ -1769,10 +1781,10 @@ pub fn expand_insert_boxes_rec(
                         continue;
                     };
                     expand_insert_boxes_rec(
-                        doc,
-                        decode_ctx,
+                        source,
                         sub,
                         layer_states,
+                        xclip_index,
                         eff_ins_layer,
                         cur,
                         cos_a,
@@ -1787,7 +1799,8 @@ pub fn expand_insert_boxes_rec(
                 _ => {
                     let raw_bb = match be {
                         EntityType::Dimension(d) => dimension_bounds_2d(doc, be, d, |x, y| (x, y)),
-                        _ => entity_raw_bbox_2d_in_doc(be, TextSource { doc, decode: decode_ctx }),
+                        _ => underlay_bounds_2d(be, xclip_index, &crate::transform::Mat4::IDENTITY)
+                            .or_else(|| entity_raw_bbox_2d_in_doc(be, source)),
                     };
                     if let Some((bx0, by0, bx1, by1)) = raw_bb {
                         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
@@ -1852,25 +1865,25 @@ pub fn expand_insert_boxes_for_smart_bbox(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
-    depth: usize,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut stack = Vec::new();
     expand_insert_boxes_rec(
-        doc,
-        &decode_ctx,
+        TextSource { doc, decode: &decode_ctx },
         ins,
         layer_states,
+        xclip_index,
         "",
         cad_kernel::KernelMat2D::identity(),
         cos_a,
         sin_a,
         do_rot,
-        depth,
+        0,
         &mut stack,
         out,
     );
@@ -2013,10 +2026,10 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 do_rot,
             )
         }
-        _ => {
+        _ => underlay_bounds_2d(e, xclip_index, &rot_mat).or_else(|| {
             let source = TextSource { doc, decode: &decode_ctx };
             leaf_entity_bbox_mat4_scaled(e, &rot_mat, !do_rot, source, doc.header.dim_scale)
-        }
+        }),
     }
 }
 

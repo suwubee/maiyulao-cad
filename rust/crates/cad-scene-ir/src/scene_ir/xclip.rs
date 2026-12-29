@@ -17,6 +17,8 @@ pub struct XClipPoly {
 pub struct XClipIndex {
     pub by_insert_handle: HashMap<u64, Arc<XClipPoly>>,
     pub by_xdic_handle: HashMap<u64, Arc<XClipPoly>>,
+    /// Where the attached pages end that no clip boundary limits.
+    pub page_sizes: crate::underlay::PageSizes,
 }
 
 /// The flat code-102 labels are not brace-delimited XRecord sections.
@@ -168,6 +170,12 @@ impl XClipPoly {
 }
 
 impl XClipIndex {
+    /// Add the sizes of the pages that `doc` attaches, read from files next to it.
+    pub fn with_page_sizes(mut self, doc: &CadDocument, path: Option<&Path>) -> Self {
+        self.page_sizes = path.map(|p| crate::underlay::PageSizes::read(doc, p)).unwrap_or_default();
+        self
+    }
+
     /// Look up the `XClipPoly` attached to an `Insert`, checking both handle and `xdictionary_handle`.
     pub fn get(&self, ins: &Insert) -> Option<&XClipPoly> {
         let h = ins.common.handle.value();

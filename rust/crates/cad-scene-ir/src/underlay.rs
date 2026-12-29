@@ -1,8 +1,114 @@
 //! Where an attached PDF, DWF or DGN page lies in the drawing that attaches it.
-use acadrust::entities::{Underlay, UnderlayDisplayFlags};
-use acadrust::types::{Vector2, Vector3};
+use acadrust::entities::{Underlay, UnderlayDisplayFlags, UnderlayType};
+use acadrust::objects::{ObjectType, UnderlayDefinition};
+use acadrust::types::{Handle, Vector2, Vector3};
+use acadrust::{CadDocument, EntityType};
 use cad_kernel::transform::Mat4;
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Width and height in inches of some pages of a PDF file, by number from 1. `None` stands for a
+/// page that cannot be read.
+pub type PageSizeHook = fn(&Path, &[usize]) -> Vec<Option<[f64; 2]>>;
+static PAGE_SIZE_HOOK: OnceLock<PageSizeHook> = OnceLock::new();
+
+/// Register the PDF reader of the process.
+pub fn register_page_size_hook(hook: PageSizeHook) {
+    let _ = PAGE_SIZE_HOOK.set(hook);
+}
+
+pub fn definition<'a>(doc: &'a CadDocument, underlay: &Underlay) -> Option<&'a UnderlayDefinition> {
+    match doc.objects.get(&underlay.definition_handle)? {
+        ObjectType::UnderlayDefinition(definition) => Some(definition),
+        _ => None,
+    }
+}
+
+/// The page of the file that a definition names, from 1.
+pub fn page_number(definition: &UnderlayDefinition) -> usize {
+    definition.page_name.trim().parse().unwrap_or(1).max(1)
+}
+
+/// Sizes of the PDF pages that one drawing attaches. The drawing does not store them, so they are
+/// read from the files.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PageSizes {
+    /// The drawing. Its folder is where the files are looked up.
+    drawing: PathBuf,
+    /// What each file gave, by the path that the drawing stores and the number of the page.
+    files: BTreeMap<String, BTreeMap<usize, Option<[f64; 2]>>>,
+    by_definition: HashMap<Handle, [f64; 2]>,
+}
+
+impl PageSizes {
+    /// Read the pages that no clip boundary limits. The others have known bounds without the file.
+    pub fn read(doc: &CadDocument, drawing: &Path) -> Self {
+        let mut sizes = Self { drawing: drawing.to_owned(), ..Default::default() };
+        if !doc.objects.values().any(|o| matches!(o, ObjectType::UnderlayDefinition(_))) {
+            return sizes;
+        }
+        let mut pages: HashMap<Handle, (&str, usize)> = HashMap::new();
+        for entity in doc.entities() {
+            let EntityType::Underlay(underlay) = entity else { continue };
+            if underlay.underlay_type != UnderlayType::Pdf || clip_outline(underlay).is_some() {
+                continue;
+            }
+            if let Some(definition) = definition(doc, underlay) {
+                let page = (definition.file_path.as_str(), page_number(definition));
+                pages.insert(underlay.definition_handle, page);
+            }
+        }
+        for &(file, page) in pages.values() {
+            sizes.files.entry(file.to_owned()).or_default().insert(page, None);
+        }
+        for (file, pages) in &mut sizes.files {
+            *pages = measure(&sizes.drawing, file, pages);
+        }
+        for (handle, (file, page)) in pages {
+            if let Some(size) = sizes.files.get(file).and_then(|pages| *pages.get(&page)?) {
+                sizes.by_definition.insert(handle, size);
+            }
+        }
+        sizes
+    }
+
+    /// True if the drawing attaches no page whose size matters.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Whether the files still give the same sizes. A file can change, or turn up later, without
+    /// a change of the drawing.
+    pub fn is_current(&self) -> bool {
+        self.files.iter().all(|(file, pages)| measure(&self.drawing, file, pages) == *pages)
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        let files = self.files.iter().map(|(file, pages)| file.capacity() + pages.len() * 32 + 64);
+        self.drawing.as_os_str().len() + self.by_definition.capacity() * 32 + files.sum::<usize>()
+    }
+}
+
+/// Sizes of the pages named by the keys of `pages`.
+fn measure<T>(
+    drawing: &Path,
+    file: &str,
+    pages: &BTreeMap<usize, T>,
+) -> BTreeMap<usize, Option<[f64; 2]>> {
+    let numbers: Vec<usize> = pages.keys().copied().collect();
+    let sizes = if cad_kernel::request_ctx::request_cancelled() {
+        Vec::new()
+    } else {
+        crate::ensure_domain_hooks_bootstrapped();
+        crate::fidelity_ext::resolve_external_underlay_path(file, drawing)
+            .zip(PAGE_SIZE_HOOK.get())
+            .map(|(path, hook)| hook(&path, &numbers))
+            .unwrap_or_default()
+    };
+    numbers.into_iter().zip(sizes.into_iter().chain(std::iter::repeat(None))).collect()
+}
 
 /// From the page, one unit per inch with the origin in its lower left corner, to the coordinates
 /// of the owner.
@@ -87,4 +193,25 @@ pub fn clip_boundary(underlay: &Underlay) -> Option<Vec<Vector3>> {
 /// page reaches the edges of the page, and the drawing does not store its size.
 pub fn clip_outline(underlay: &Underlay) -> Option<Vec<Vector3>> {
     clip_boundary(underlay).filter(|_| !clip_is_inverted(underlay))
+}
+
+/// The edge of what is shown, in the coordinates of the owner. `None` if it is the edge of a page
+/// of unknown size.
+pub fn outline(underlay: &Underlay, sizes: &PageSizes) -> Option<Vec<Vector3>> {
+    clip_outline(underlay).or_else(|| {
+        let size = *sizes.by_definition.get(&underlay.definition_handle)?;
+        placement_is_regular(underlay).then(|| page_outline(underlay, size))
+    })
+}
+
+/// Bounds of [`outline`] after `place`. Without `sizes`, only a clip boundary has known bounds.
+pub fn bounds(
+    underlay: &Underlay,
+    sizes: Option<&PageSizes>,
+    place: &Mat4,
+) -> Option<(f64, f64, f64, f64)> {
+    let edge = sizes.map_or_else(|| clip_outline(underlay), |sizes| outline(underlay, sizes))?;
+    let points: Vec<[f64; 2]> =
+        edge.iter().map(|p| place.apply_xyz_xy(p.x, p.y, p.z).into()).collect();
+    cad_kernel::geom2d::bbox_from_points(&points).map(Into::into)
 }

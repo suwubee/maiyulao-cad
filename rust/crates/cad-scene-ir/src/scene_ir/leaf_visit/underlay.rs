@@ -1,6 +1,6 @@
 //! Bounds of PDF, DWF and DGN underlays.
 use super::*;
-use crate::underlay::clip_outline;
+use crate::underlay::{outline, PageSizes};
 use acadrust::entities::Underlay;
 
 const EXTENT_UNKNOWN: &str = "underlay_extent_unknown";
@@ -19,17 +19,27 @@ pub(in crate::scene_ir) fn unknown_extents_reason(count: usize) -> Option<String
     (count > 0).then(|| format!("{EXTENT_UNKNOWN}({count})"))
 }
 
+impl PreparedSceneXref<'_> {
+    /// Every size that a scene was built with.
+    pub(in crate::scene_ir) fn page_sizes(root: &XClipIndex, xrefs: &[Option<&Self>]) -> Vec<PageSizes> {
+        let indexes = xrefs.iter().flatten().map(|xref| &xref.xclip);
+        let sizes = std::iter::once(root).chain(indexes).map(|index| &index.page_sizes);
+        sizes.filter(|sizes| !sizes.is_empty()).cloned().collect()
+    }
+}
+
 impl BuildCtx<'_> {
-    /// One row per underlay: its clip boundary, or the insertion point alone. An underlay counts
-    /// as one of unknown size only when it has a row, so the count matches the rows reported.
+    /// One row per underlay: its clip boundary, the edge of its page, or the insertion point alone.
+    /// An underlay counts as one of unknown size only when it has a row, so the count matches the
+    /// rows reported.
     pub(super) fn visit_underlay(
         &mut self,
         underlay: &Underlay,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
-        let clipped = clip_outline(underlay);
-        let known = clipped.is_some();
-        let points: Vec<[f64; 2]> = clipped
+        let shown = outline(underlay, &self.xclip.page_sizes);
+        let known = shown.is_some();
+        let points: Vec<[f64; 2]> = shown
             .unwrap_or_else(|| vec![underlay.insertion_point])
             .into_iter()
             .map(|p| leaf.world.apply_xyz_xy(p.x, p.y, p.z).into())

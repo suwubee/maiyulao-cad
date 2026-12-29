@@ -3102,12 +3102,23 @@ fn page_size_mm(page: &Page<'_>) -> [f64; 2] {
     [f64::from(w_pt) * pt_to_mm, f64::from(h_pt) * pt_to_mm]
 }
 
-/// [`page_size_mm`] of one page of a file, without reading what is drawn on it.
-pub(crate) fn read_page_size_mm(path: &Path, page_1based: usize) -> Result<[f64; 2], CadError> {
-    let (pdf, _, _) = crate::pdf_guard::open_pdf_bounded(path)?;
-    let pages = pdf.pages();
-    let index = checked_page_index(path, page_1based, pages.len())?;
-    Ok(page_size_mm(&pages[index]))
+/// Width and height in inches of some pages of a file, by number from 1, without reading what is
+/// drawn on them. `None` for a page that cannot be read.
+pub(crate) fn page_sizes_in(path: &Path, pages_1based: &[usize]) -> Vec<Option<[f64; 2]>> {
+    let read = || -> Result<Vec<_>, CadError> {
+        let bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
+        let _reading = crate::memory_budget::reading_pdf(bytes)?;
+        let (pdf, _, _) = crate::pdf_guard::open_pdf_bounded(path)?;
+        let pages = pdf.pages();
+        let size = |&number: &usize| {
+            let index = checked_page_index(path, number, pages.len()).ok()?;
+            let size = page_size_mm(&pages[index]).map(|mm| mm / 25.4);
+            size.iter().all(|side| side.is_finite() && *side > 0.0).then_some(size)
+        };
+        Ok(pages_1based.iter().map(size).collect())
+    };
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+    read.ok().and_then(Result::ok).unwrap_or_else(|| vec![None; pages_1based.len()])
 }
 
 fn checked_page_index(path: &Path, page_1based: usize, total_pages: usize) -> Result<usize, CadError> {

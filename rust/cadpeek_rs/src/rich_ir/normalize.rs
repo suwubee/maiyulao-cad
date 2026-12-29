@@ -208,7 +208,7 @@ impl<'a> PreparedLayout<'a> {
         }
         let prep = Self::prepare(doc.as_ref(), path, layout_arg, auto_rotate, need_bbox)
             .map_err(crate::CadError::from)?;
-        if !prep.underlay_pages.is_empty() {
+        if !prep.underlay_pages.is_empty() || !prep.xclip_index.page_sizes.is_empty() {
             // Attached files change without the drawing, or turn up later.
             return Ok(prep);
         }
@@ -292,7 +292,8 @@ impl<'a> PreparedLayout<'a> {
         let do_rot = ucs_deg.abs() > 1.0;
         let rad = -ucs_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
-        let xclip_index = crate::scene_ir::build_xclip_index(doc);
+        let xclip_index =
+            crate::scene_ir::build_xclip_index(doc).with_page_sizes(doc, need_bbox.then_some(path));
         let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
         let key = path.to_string_lossy();
         let resolved_xrefs = if let Some(version) = crate::doc_loader::request_host_version(&key) {
@@ -387,13 +388,9 @@ impl<'a> PreparedLayout<'a> {
                         continue;
                     }
                 }
-                let page_box = underlay::shown_bounds(&underlay_pages, doc, e, path, |x, y| {
-                    let (x, y) = anno.apply(x, y);
-                    if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
-                });
-                if let Some(eb) = page_box.or_else(|| crate::geometry_core::annotated_entity_bbox(
+                if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
                     doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
-                )) {
+                ) {
                     boxes.push(eb);
                     box_is_text.push(is_text_like_entity(e));
                 }
@@ -655,10 +652,10 @@ fn expand_sparse_inserts_into_boxes(
                     doc,
                     ins,
                     layer_states,
+                    Some(xclip_index),
                     cos_a,
                     sin_a,
                     do_rot,
-                    0,
                     &mut expanded,
                 );
                 if expanded.len() > before {
@@ -1041,7 +1038,8 @@ impl<'a> PreparedXrefBboxNode<'a> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
             let eff_layer_states = crate::effective_xref_layer_states(parent_layer_states, xr);
-            let xclip_index = crate::scene_ir::build_xclip_index(&xr.doc);
+            let xclip_index = crate::scene_ir::build_xclip_index(&xr.doc)
+                .with_page_sizes(&xr.doc, Some(&xr.resolved_path));
             let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_xclip(
                 &xr.doc,
                 &eff_layer_states,

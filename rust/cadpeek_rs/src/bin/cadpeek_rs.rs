@@ -2892,8 +2892,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         &cached.doc, &layout, &build_layer_states(&cached.doc),
                     )?;
                     drop(cached);
-                    _rust_core::scene_ir::load_or_build_scene_with_rotate(&file, &measure_layout, !no_rotate)?;
-                    _rust_core::request_doc_id(&file).and_then(|snapshot| {
+                    let scene = _rust_core::scene_ir::load_or_build_scene_with_rotate(&file, &measure_layout, !no_rotate)?;
+                    // The key does not cover attached files.
+                    _rust_core::request_doc_id(&file).filter(|_| scene.page_sizes.is_empty()).and_then(|snapshot| {
                         measure_cache::Entry::new(&file, raw_args, &pack, source_file.as_deref(), &snapshot)
                     })
                 } else {

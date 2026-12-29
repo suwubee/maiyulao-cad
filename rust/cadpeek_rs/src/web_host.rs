@@ -15,6 +15,7 @@ use std::time::Duration;
 use cad_kernel::request_ctx::request_cancelled;
 use cad_runtime::runtime_config::RuntimeConfig;
 use cad_scene_ir::cache_version::FileVersion;
+use cad_scene_ir::underlay::PageSizes;
 use cad_scene_ir::scene_ir::{
     build_web_sheet_index, extract_web_layer_table, extract_web_sheet_properties_filtered,
     PageCursor, QueryCountsOpts, QueryExecOpts, QueryPage, SceneQueryFilter, WebSheetIndex,
@@ -81,6 +82,7 @@ struct CachedSheetEntry {
     file: PathBuf,
     layout: String,
     version: FileVersion,
+    page_sizes: Vec<PageSizes>,
     index: Arc<WebSheetIndex>,
 }
 
@@ -130,7 +132,8 @@ impl NativeWebBackend {
             let mut guard = self.pinned_scenes.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard
                 .iter()
-                .position(|e| e.file == doc_path && e.layout == resolved && e.version.same_content(version))
+                .position(|e| e.file == doc_path && e.layout == resolved && e.version.same_content(version)
+                    && e.scene.page_sizes_are_current())
             {
                 if let Some(hit) = guard.remove(pos) {
                     let scene = Arc::clone(&hit.scene);
@@ -181,7 +184,8 @@ impl NativeWebBackend {
             let mut guard = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard
                 .iter()
-                .position(|e| e.file == doc_path && e.layout == resolved && e.version.same_content(version))
+                .position(|e| e.file == doc_path && e.layout == resolved && e.version.same_content(version)
+                    && e.page_sizes == scene.page_sizes)
             {
                 if let Some(hit) = guard.remove(pos) {
                     let index = Arc::clone(&hit.index);
@@ -202,6 +206,7 @@ impl NativeWebBackend {
             file: doc_path.to_path_buf(),
             layout: resolved.clone(),
             version,
+            page_sizes: scene.page_sizes.clone(),
             index: Arc::clone(&index),
         });
         drop(guard);
