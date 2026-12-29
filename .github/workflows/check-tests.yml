@@ -1,0 +1,41 @@
+name: underlay page gate
+on:
+  push:
+    branches: ["check/underlay-page-gate"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: --cap-lints=warn
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - run: echo "CARGO_TERM_COLOR=never" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: |
+          cp .github/workflows/check-tests.yml /tmp/w.yml
+          git config user.name check; git config user.email check@example.invalid
+          git fetch -q https://github.com/daugf2527/maiyulao-cad.git main
+          gate() { python3 scripts/ci/verify_architecture_gates.py --phase p2 > /tmp/gate.txt 2>&1 && echo "exit 0" || echo "exit $?"; grep -v RATCHET-CLEANUP /tmp/gate.txt | tail -70 | cut -c1-400; }
+          echo "=== start"
+          echo "--- pull request as it is"; git checkout -q f5ea2f1e; gate
+          echo "--- with the fix"; git checkout -q dccdaa30; gate
+          echo "--- with the fix, merged with main"; git merge -q --no-edit FETCH_HEAD 2>&1 | tail -3; git log -1 --format=%p; gate
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli -E 'test(underlay) | test(raster) | test(image) | test(pdf) | test(rich_ir)' > a.txt 2>&1 || true
+          grep -hE "^error|^warning|panicked|Summary|FAIL" -A9 a.txt | grep -vE "^--$" | cut -c1-400 | head -120
+          RUSTFLAGS= cargo clippy -q --locked -p maiyulao-cad --no-default-features --features cli --all-targets > d.txt 2>&1 || true
+          echo "--- clippy"; grep -E "normalize.rs|raster_vpclip.rs" -B6 d.txt | head -40
+          echo "=== end"
