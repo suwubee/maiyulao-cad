@@ -1,0 +1,32 @@
+name: underlay size quick
+on:
+  push:
+    branches: ["check/underlay-size-quick"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: --cap-lints=warn
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - run: echo "CARGO_TERM_COLOR=never" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: |
+          echo "=== start"
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 2>&1 | tail -4 | cut -c1-600
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli -E 'test(underlay) | test(reason_codes) | binary(cli_query_underlay)' > a.txt 2>&1 || true
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p cad-scene-ir -p cad-plugin-api -E 'test(underlay) | test(xclip) | test(cache)' > b.txt 2>&1 || true
+          grep -hE "^error|^warning|panicked|Summary|FAIL" -A9 a.txt b.txt | grep -vE "^--$" | cut -c1-400 | head -150
+          echo "=== end"
