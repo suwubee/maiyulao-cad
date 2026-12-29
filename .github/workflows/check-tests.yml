@@ -1,0 +1,53 @@
+name: underlay size
+on:
+  push:
+    branches: ["check/underlay-bounds"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: --cap-lints=warn
+      CARGO_TERM_COLOR: never
+      UPSTREAM: cb3cde51
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - run: echo "CARGO_TERM_COLOR=never" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: |
+          pip install -q pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml > pip.txt 2>&1 || tail -5 pip.txt
+          cp -r check /tmp/check
+          sudo apt-get install -y -q poppler-utils > apt.txt 2>&1 || tail -3 apt.txt
+          echo "=== start"
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 > gate.txt 2>&1 && echo "gate exit 0" || echo "gate exit $?"
+          grep -v RATCHET-CLEANUP gate.txt | tail -70 | cut -c1-400; rm gate.txt
+          python3 -m pytest -q tests/test_four_dim_gate.py 2>&1 | tail -4
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli > a.txt 2>&1 || true
+          cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
+          grep -hE "^error|^warning: unused|panicked|Summary|FAIL" -A6 a.txt b.txt | grep -vE "^--$" | cut -c1-300 | tail -90
+          grep -hE "PASS.*(rich_ir::underlay|leaf_visit::underlay|cli_query_underlay)" a.txt b.txt | sort -u | cut -c1-160
+          T=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
+          cargo build -q --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
+          cp $T/debug/maiyulao-cad /tmp/new
+          cargo build -q --release --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
+          cp $T/release/maiyulao-cad /tmp/fast
+          NEW=$(git rev-parse HEAD); git checkout -q $UPSTREAM
+          cargo build -q --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
+          cp $T/debug/maiyulao-cad /tmp/old
+          cd ../..
+          python3 /tmp/check/sizes.py /tmp/old /tmp/new /tmp/fast
+          python3 /tmp/check/pages.py /tmp/old /tmp/new
+          cd rust/cadpeek_rs; git checkout -q $NEW; echo "--- clippy, against 976"; RUSTFLAGS=--cap-lints=warn python3 /tmp/check/lints.py cb3cde51
+          echo "=== end"
