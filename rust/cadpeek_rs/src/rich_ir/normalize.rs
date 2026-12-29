@@ -2059,6 +2059,22 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
+    /// Where `img` lies. The images of an attached page are in the cache already and have no file.
+    fn raster_quad_spec(
+        &self,
+        img: &acadrust::entities::RasterImage,
+        mat: SceneMat2D,
+        alpha_u8: u8,
+    ) -> Option<raster_vpclip::RasterQuadSpec> {
+        let of_page = img.file_path.starts_with(crate::pdf_images::PAGE_IMAGE)
+            && self.raster_cache.contains_key(Path::new(&img.file_path));
+        if of_page {
+            raster_vpclip::raster_quad_spec_at(self.doc, img, (&img.file_path).into(), mat, alpha_u8)
+        } else {
+            raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
+        }
+    }
+
     fn emit_raster_image_or_placeholder(
         &mut self,
         img: &acadrust::entities::RasterImage,
@@ -2069,14 +2085,7 @@ impl<'a> RichBuildCtx<'a> {
         clip_id: Option<u32>,
     ) {
         if self.decode_rasters {
-            let of_page = img.file_path.starts_with(crate::pdf_images::PAGE_IMAGE)
-                && self.raster_cache.contains_key(Path::new(&img.file_path));
-            let spec = if of_page {
-                raster_vpclip::raster_quad_spec_at(self.doc, img, (&img.file_path).into(), mat, alpha_u8)
-            } else {
-                raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
-            };
-            if let Some(spec) = spec {
+            if let Some(spec) = self.raster_quad_spec(img, mat, alpha_u8) {
                 let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
                     cached.clone()
                 } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
