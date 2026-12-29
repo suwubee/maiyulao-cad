@@ -1,0 +1,52 @@
+name: underlay page
+on:
+  push:
+    branches: ["check/underlay-page"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      RUSTFLAGS: --cap-lints=warn
+      CARGO_TERM_COLOR: never
+      UPSTREAM: 745959df
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - run: echo "CARGO_TERM_COLOR=never" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: |
+          pip install -q pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml > pip.txt 2>&1 || tail -5 pip.txt
+          cp -r check /tmp/check
+          sudo apt-get install -y -q poppler-utils > apt.txt 2>&1 || tail -3 apt.txt
+          echo "=== start"
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 2>&1 | tail -3
+          python3 -m pytest -q tests/test_four_dim_gate.py 2>&1 | tail -4
+          cd rust/cadpeek_rs
+          cargo nextest run --locked --no-tests=pass --no-fail-fast -p maiyulao-cad --no-default-features --features cli > a.txt 2>&1 || true
+          cargo nextest run --locked --no-tests=pass --no-fail-fast --workspace --exclude maiyulao-cad > b.txt 2>&1 || true
+          grep -hE "^error|^warning: unused|panicked|Summary|FAIL" -A6 a.txt b.txt | grep -vE "^--$" | cut -c1-300 | tail -90
+          grep -hE "PASS.*(rich_ir::underlay|leaf_visit::underlay)" a.txt b.txt | sort -u | cut -c1-160
+          echo "--- clippy on the changed files"
+          RUSTFLAGS= cargo clippy -q --locked -p maiyulao-cad --no-default-features --features cli --all-targets > d.txt 2>&1 || true
+          RUSTFLAGS= cargo clippy -q --locked --workspace --exclude maiyulao-cad --all-targets >> d.txt 2>&1 || true
+          grep -E "pdf_ingest.rs|pdf_images.rs|underlay.rs|raster_vpclip.rs|normalize.rs|explode_bridge.rs|render.rs|fidelity_ext.rs" -B6 d.txt | head -90
+          T=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
+          cargo build -q --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
+          cp $T/debug/maiyulao-cad /tmp/new
+          git checkout -q $UPSTREAM
+          cargo build -q --locked --no-default-features --features cli --bin maiyulao-cad 2>&1 | tail -3
+          cp $T/debug/maiyulao-cad /tmp/old
+          cd ../..
+          python3 /tmp/check/pages.py /tmp/old /tmp/new
+          echo "=== end"
