@@ -131,7 +131,7 @@ impl<'a> DocViewContext<'a> {
         let layer_states = build_layer_states(doc);
         let text_styles = build_text_style_map(doc);
         let text_style_fonts = render::build_text_style_font_map(doc);
-        let xclip_index = crate::scene_ir::build_xclip_index(doc);
+        let xclip_index = crate::scene_ir::build_xclip_index(doc).with_page_sizes(doc, path);
         let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
         let anno_active_scale_name = cad_enablers::document_annotation_scale(doc).name;
         let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));

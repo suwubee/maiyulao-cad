@@ -304,7 +304,7 @@ reason_codes! {
     PdfClosedShapeAreaLossy => "pdf_closed_shape_area_lossy", Topology,
         "Some closed shapes in the PDF could not keep their area; areas measured from the PDF are approximate.";
     UnderlayExtentUnknown => "underlay_extent_unknown", Unsupported,
-        "The drawing does not store the size of some underlays; only their insertion points are in the bounds.";
+        "The size of some underlays is unknown, as no attached PDF file could be read for it; only their insertion points are in the bounds.";
 }
 
 /// Frozen prefixes of the independent V5 snapshot. Keep the lengths fixed.

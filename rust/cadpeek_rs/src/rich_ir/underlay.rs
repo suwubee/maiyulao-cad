@@ -4,14 +4,13 @@ use crate::fidelity_ext::{resolve_external_underlay_path, ResolvedXref};
 use crate::pdf_curves::PdfCurveMode;
 use crate::pdf_images::{attach_in_memory, PageImages};
 use crate::pdf_ingest::{
-    load_single_pdf_page_for_export_with_mode, read_page_size_mm, PdfMaterialization, PdfScaleMode,
+    load_single_pdf_page_for_export_with_mode, page_sizes_in, PdfMaterialization, PdfScaleMode,
 };
 use crate::{CadError, LayerState};
 use acadrust::entities::{Underlay, UnderlayDisplayFlags, UnderlayType};
-use acadrust::objects::{ObjectType, UnderlayDefinition};
 use acadrust::types::Vector3;
 use acadrust::{CadDocument, EntityType};
-use cad_scene_ir::underlay::{clip_outline, page_outline};
+use cad_scene_ir::underlay::{clip_outline, definition, page_number, page_outline};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,21 +51,13 @@ pub(super) fn is_on(underlay: &Underlay) -> bool {
     underlay.flags.contains(UnderlayDisplayFlags::ON)
 }
 
-fn definition<'a>(doc: &'a CadDocument, underlay: &Underlay) -> Option<&'a UnderlayDefinition> {
-    match doc.objects.get(&underlay.definition_handle)? {
-        ObjectType::UnderlayDefinition(definition) => Some(definition),
-        _ => None,
-    }
-}
-
 /// The attached file, if the rules for external references allow it.
 pub(super) fn file(doc: &CadDocument, underlay: &Underlay, parent_path: &Path) -> Option<PathBuf> {
     resolve_external_underlay_path(&definition(doc, underlay)?.file_path, parent_path)
 }
 
 fn page_key(doc: &CadDocument, underlay: &Underlay, parent_path: &Path) -> Option<PageKey> {
-    let page = definition(doc, underlay)?.page_name.trim().parse::<usize>().unwrap_or(1);
-    Some((file(doc, underlay, parent_path)?, page.max(1)))
+    Some((file(doc, underlay, parent_path)?, page_number(definition(doc, underlay)?)))
 }
 
 /// The page that an underlay attaches, if it was read.
@@ -77,23 +68,6 @@ pub(super) fn find<'p, T>(
     parent_path: &Path,
 ) -> Option<&'p T> {
     pages.get(&page_key(doc, underlay, parent_path)?)
-}
-
-/// Bounds of what an underlay shows, after `place`.
-pub(super) fn shown_bounds(
-    pages: &UnderlayPages,
-    doc: &CadDocument,
-    entity: &EntityType,
-    parent_path: &Path,
-    place: impl Fn(f64, f64) -> (f64, f64),
-) -> Option<(f64, f64, f64, f64)> {
-    let EntityType::Underlay(underlay) = entity else {
-        return None;
-    };
-    let page = find(pages, doc, underlay, parent_path)?.as_ref().filter(|_| is_on(underlay))?;
-    let points: Vec<[f64; 2]> =
-        page.outline(underlay).iter().map(|p| place(p.x, p.y).into()).collect();
-    cad_kernel::geom2d::bbox_from_points(&points).map(Into::into)
 }
 
 /// Images of all pages by name, and their size in bytes.
@@ -113,7 +87,6 @@ pub(super) fn images(
 fn load_page((file, page): &PageKey, room: &mut usize) -> Result<UnderlayPage, CadError> {
     let size = std::fs::metadata(file).map_or(0, |meta| meta.len());
     let _reading = crate::memory_budget::reading_pdf(size)?;
-    let [width, height] = read_page_size_mm(file, *page)?;
     let loaded = load_single_pdf_page_for_export_with_mode(
         file,
         *page,
@@ -121,6 +94,10 @@ fn load_page((file, page): &PageKey, room: &mut usize) -> Result<UnderlayPage, C
         PdfCurveMode::Native,
         PdfMaterialization { capture_images: true, ..Default::default() },
     )?;
+    let size_in = page_sizes_in(file, &[*page])
+        .pop()
+        .flatten()
+        .ok_or_else(|| CadError::parse_error("PDF page without a size"))?;
     let complete = !loaded.truncated_entities
         && loaded.skipped_raster_images == 0
         && loaded.unsupported_shadings == 0
@@ -145,7 +122,7 @@ fn load_page((file, page): &PageKey, room: &mut usize) -> Result<UnderlayPage, C
             children: Vec::new(),
         },
         images,
-        size_in: [width / MM_PER_INCH, height / MM_PER_INCH],
+        size_in,
         complete: complete && all_placed,
     })
 }
@@ -215,7 +192,9 @@ mod tests {
     use crate::rich_ir::{
         build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
     };
-    use acadrust::entities::Insert;
+    use crate::scene_ir::{load_or_build_scene_with_rotate, NormalizedScene};
+    use acadrust::entities::{Insert, Line};
+    use acadrust::objects::{ObjectType, UnderlayDefinition};
     use acadrust::tables::BlockRecord;
     use acadrust::types::Vector2;
     use acadrust::Handle;
@@ -457,10 +436,10 @@ mod tests {
         assert_eq!(ir.unsupported_count, 0, "{:?}", ir.unsupported_kinds);
     }
 
-    #[test]
-    fn a_page_follows_the_block_or_external_reference_that_holds_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("xref");
+    /// A page in a block at x = 100 and one in an external reference at x = 200, both three
+    /// times as wide.
+    fn nested(dir: &Path) -> CadDocument {
+        let sub = dir.join("xref");
         std::fs::create_dir(&sub).unwrap();
         write_pdf(&sub.join("site.pdf"), &[(PAGE, LINE)]);
         let mut child = CadDocument::new();
@@ -482,11 +461,182 @@ mod tests {
             insert.set_x_scale(3.0);
             doc.add_entity(EntityType::Insert(insert)).unwrap();
         }
-        let (ir, _) = draw(&doc, dir.path());
+        doc
+    }
+
+    #[test]
+    fn a_page_follows_the_block_or_external_reference_that_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ir, bounds) = draw(&nested(dir.path()), dir.path());
         assert_eq!(ir.unsupported_count, 0, "{:?}", ir.unsupported_kinds);
         let strokes = strokes(&ir);
         assert_eq!(strokes.len(), 4);
         assert_points(&strokes[0].0, &[[103.0, 0.25], [103.0, 0.75]]);
         assert_points(&strokes[2].0, &[[203.0, 0.25], [203.0, 0.75]]);
+        let (x0, y0, x1, y1) = bounds.unwrap();
+        assert_points(&[[x0, y0], [x1, y1]], &[[100.0, 0.0], [206.0, 1.0]]);
+    }
+
+    fn save(doc: &CadDocument, dir: &Path) -> String {
+        let path = dir.join("host.dxf");
+        acadrust::DxfWriter::new(doc).write_to_file(&path).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn scene(path: &str) -> Arc<NormalizedScene> {
+        load_or_build_scene_with_rotate(path, "Model", false).unwrap()
+    }
+
+    /// Lower left and upper right corner of every underlay that `query` lists.
+    fn rows(scene: &NormalizedScene) -> Vec<[f64; 2]> {
+        let rows = scene.entities.iter().filter(|e| e.etype == "UNDERLAY");
+        rows.flat_map(|e| [[e.bbox[0], e.bbox[1]], [e.bbox[2], e.bbox[3]]]).collect()
+    }
+
+    /// Corners of the drawing that `inspect` gives.
+    fn inspected(path: &str) -> [[f64; 2]; 2] {
+        let found = crate::inspect_impl(path, "Model", false).unwrap().bbox.unwrap();
+        [[found.xmin, found.ymin], [found.xmax, found.ymax]]
+    }
+
+    fn unknown(scene: &NormalizedScene) -> Vec<String> {
+        let mut reasons = scene.degraded_reasons();
+        reasons.retain(|reason| reason.starts_with("underlay"));
+        reasons
+    }
+
+    #[test]
+    fn query_and_inspect_use_the_size_of_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let turned = "/MediaBox [0 0 144 72] /Rotate 90";
+        write_pdf(&dir.path().join("set.pdf"), &[(PAGE, LINE), (turned, LINE)]);
+        let clip = |u: &mut Underlay, active: bool, inverted: bool| {
+            u.clip_boundary_vertices = vec![Vector2::new(0.5, 0.0), Vector2::new(1.5, 0.5)];
+            u.flags.set(UnderlayDisplayFlags::CLIPPING, active);
+            u.clip_inverted = inverted;
+        };
+        let check = |page: &str, edit: &dyn Fn(&mut Underlay), want: [[f64; 2]; 2]| {
+            let mut doc = CadDocument::new();
+            attach(&mut doc, "set.pdf", page, |u| {
+                u.insertion_point = Vector3::new(10.0, 20.0, 0.0);
+                edit(u);
+            });
+            let path = save(&doc, dir.path());
+            let scene = scene(&path);
+            assert_points(&rows(&scene), &want);
+            assert_points(&inspected(&path), &want);
+            assert_eq!(unknown(&scene), [""; 0]);
+        };
+        check("1", &|u| u.set_scale(2.0), [[10.0, 20.0], [14.0, 22.0]]);
+        check("1", &|u| u.rotation = std::f64::consts::FRAC_PI_2, [[9.0, 20.0], [10.0, 22.0]]);
+        check("2", &|_| {}, [[10.0, 20.0], [11.0, 22.0]]);
+        check("1", &|u| clip(u, true, false), [[10.5, 20.0], [11.5, 20.5]]);
+        check("1", &|u| clip(u, true, true), [[10.0, 20.0], [12.0, 21.0]]);
+        check("1", &|u| clip(u, false, false), [[10.0, 20.0], [12.0, 21.0]]);
+    }
+
+    #[test]
+    fn pages_in_blocks_and_external_references_have_their_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = save(&nested(dir.path()), dir.path());
+        let scene = scene(&path);
+        let mut rows = rows(&scene);
+        rows.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_points(&rows, &[[100.0, 0.0], [106.0, 1.0], [200.0, 0.0], [206.0, 1.0]]);
+        assert_eq!(unknown(&scene), [""; 0]);
+        assert_points(&inspected(&path), &[[100.0, 0.0], [206.0, 1.0]]);
+    }
+
+    #[test]
+    fn a_page_in_a_block_with_many_lines_has_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, LINE)]);
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("SHEET");
+        block.handle = doc.allocate_handle();
+        let owner = block.handle;
+        doc.block_records.add(block).unwrap();
+        attach(&mut doc, "site.pdf", "1", |u| {
+            u.common.owner_handle = owner;
+            u.set_scale(10.0);
+        });
+        for x in 0..14 {
+            let mut line = Line::from_coords(f64::from(x), 0.0, 0.0, f64::from(x), 5.0, 0.0);
+            line.common.owner_handle = owner;
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        doc.add_entity(EntityType::Insert(Insert::new("SHEET", Vector3::ZERO))).unwrap();
+        let (_, bounds) = draw(&doc, dir.path());
+        let (x0, y0, x1, y1) = bounds.unwrap();
+        assert_points(&[[x0, y0], [x1, y1]], &[[0.0, 0.0], [20.0, 10.0]]);
+        assert_points(&inspected(&save(&doc, dir.path())), &[[0.0, 0.0], [20.0, 10.0]]);
+    }
+
+    #[test]
+    fn a_page_without_a_readable_size_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("project");
+        std::fs::create_dir(&inside).unwrap();
+        write_pdf(&dir.path().join("outside.pdf"), &[(PAGE, LINE)]);
+        write_pdf(&inside.join("site.pdf"), &[(PAGE, LINE)]);
+        std::fs::write(inside.join("broken.pdf"), b"%PDF-1.4\n").unwrap();
+        for (file, page) in [("gone.pdf", "1"), ("../outside.pdf", "1"), ("broken.pdf", "1"), ("site.pdf", "3")] {
+            let mut doc = CadDocument::new();
+            attach(&mut doc, file, page, |u| u.insertion_point = Vector3::new(10.0, 20.0, 0.0));
+            let scene = scene(&save(&doc, &inside));
+            assert_points(&rows(&scene), &[[10.0, 20.0], [10.0, 20.0]]);
+            assert_eq!(unknown(&scene), ["underlay_extent_unknown(1)"], "{file} {page}");
+        }
+    }
+
+    #[test]
+    fn a_scene_is_kept_only_while_the_attached_file_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("site.pdf");
+        let mut doc = CadDocument::new();
+        attach(&mut doc, "site.pdf", "1", |_| {});
+        let path = save(&doc, dir.path());
+        let first = scene(&path);
+        assert_eq!(unknown(&first), ["underlay_extent_unknown(1)"]);
+        assert!(Arc::ptr_eq(&first, &scene(&path)), "nothing changed");
+
+        write_pdf(&file, &[(PAGE, LINE)]);
+        let sized = scene(&path);
+        assert_points(&rows(&sized), &[[0.0, 0.0], [2.0, 1.0]]);
+        assert_eq!(unknown(&sized), [""; 0]);
+        // The size did not change, so the scene still holds.
+        write_pdf(&file, &[(PAGE, "0 0 m 9 9 l S")]);
+        assert!(Arc::ptr_eq(&sized, &scene(&path)), "only the content changed");
+
+        write_pdf(&file, &[("/MediaBox [0 0 216 72]", LINE)]);
+        let wider = scene(&path);
+        assert_points(&rows(&wider), &[[0.0, 0.0], [3.0, 1.0]]);
+        std::fs::remove_file(&file).unwrap();
+        let gone = scene(&path);
+        assert_eq!(unknown(&gone), ["underlay_extent_unknown(1)"]);
+        // The identity stands for the drawing and its external references only.
+        for later in [&sized, &wider, &gone] {
+            assert_eq!(later.doc_id(), first.doc_id());
+        }
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn the_web_viewer_finds_a_page_at_its_present_size() {
+        use cad_web::WebCadBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = CadDocument::new();
+        attach(&mut doc, "site.pdf", "1", |_| {});
+        let path = save(&doc, dir.path());
+        let web = crate::web_host::NativeWebBackend::new();
+        let found = |x: f64| {
+            let at = [x, 0.4, x + 0.1, 0.6];
+            web.pick_at(Path::new(&path), "Model", at, 10).unwrap().to_string().contains("UNDERLAY")
+        };
+        assert_eq!([found(1.5), found(2.5)], [false, false]);
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, LINE)]);
+        assert_eq!([found(1.5), found(2.5)], [true, false]);
+        write_pdf(&dir.path().join("site.pdf"), &[("/MediaBox [0 0 216 72]", LINE)]);
+        assert_eq!([found(1.5), found(2.5)], [true, true]);
     }
 }

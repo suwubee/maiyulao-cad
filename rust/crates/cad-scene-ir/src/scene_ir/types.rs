@@ -1259,6 +1259,9 @@ pub struct NormalizedScene {
     pub spline_errors: Vec<String>,
     pub(super) omitted_regions: region_area::OmittedRegions,
     pub(super) unknown_underlay_extents: usize,
+    /// Sizes read from attached files, for the drawing and its external references. `doc_id` does
+    /// not cover these files.
+    pub page_sizes: Vec<crate::underlay::PageSizes>,
     // Other wire projections contribute length but never enter the planar loop solver.
     pub projection_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
@@ -1274,6 +1277,11 @@ pub struct NormalizedScene {
 }
 
 impl NormalizedScene {
+    /// Whether the attached files still give the sizes that the scene was built with.
+    pub fn page_sizes_are_current(&self) -> bool {
+        self.page_sizes.iter().all(crate::underlay::PageSizes::is_current)
+    }
+
     /// Centers of the non-blank texts, with their `entities` index. Built on the first use.
     pub fn text_rtree(&self) -> &RTree<GeomWithData<[f64; 2], usize>> {
         self.text_rtree.get_or_init(|| {

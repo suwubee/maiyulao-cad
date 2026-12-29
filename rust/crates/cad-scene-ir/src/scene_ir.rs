@@ -146,7 +146,7 @@ impl<'a> PreparedSceneXref<'a> {
                     xref: xr,
                     layers: LayerTable::from_layer_states(&eff_states),
                     layer_states: eff_states,
-                    xclip: build_xclip_index(&xr.doc),
+                    xclip: build_xclip_index(&xr.doc).with_page_sizes(&xr.doc, Some(&xr.resolved_path)),
                     sort_index,
                     style_fonts: build_style_font_map(&xr.doc),
                     proxy_banners: ProxyBannerRegistry::from_doc(&xr.doc),
@@ -1324,7 +1324,7 @@ fn build_scene_with_diagnostics(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, parent_path);
     let canonical_layer_states = crate::build_layer_states(doc);
     let mut layers = LayerTable::from_layer_states(&canonical_layer_states);
-    let xclip = build_xclip_index(doc);
+    let xclip = build_xclip_index(doc).with_page_sizes(doc, parent_path);
     let missing_shx_fonts = if shx_dirs.is_empty() {
         crate::shx_font::find_missing_shx_fonts_with_registry(doc, &decode_ctx.shx_registry)
     } else {
@@ -1910,6 +1910,7 @@ fn build_scene_with_diagnostics(
         spline_errors,
         omitted_regions,
         unknown_underlay_extents,
+        page_sizes: PreparedSceneXref::page_sizes(&xclip, &xref_by_id),
         projection_errors,
         occluded_entities_count,
         include_hidden_layers,
