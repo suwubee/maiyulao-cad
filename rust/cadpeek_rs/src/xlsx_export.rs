@@ -607,12 +607,14 @@ fn parse_headers(raw_headers: &Value) -> Result<(Vec<ColumnDef>, BTreeMap<String
     let mut lookup = BTreeMap::new();
     for (idx, item) in arr.iter().enumerate() {
         let col = parse_single_header(item, idx)?;
-        let col_u16 = idx as u16;
         if !col.key.is_empty() {
-            lookup.entry(col.key.clone()).or_insert(col_u16);
+            lookup.entry(col.key.clone()).or_insert(idx as u16);
         }
-        lookup.entry(col.label.clone()).or_insert(col_u16);
         defs.push(col);
+    }
+    // Register display aliases only after every key, so an earlier label cannot shadow a key.
+    for (idx, col) in defs.iter().enumerate() {
+        lookup.entry(col.label.clone()).or_insert(idx as u16);
     }
     Ok((defs, lookup))
 }

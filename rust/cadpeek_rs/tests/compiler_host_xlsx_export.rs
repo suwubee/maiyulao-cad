@@ -38,6 +38,39 @@ fn read_zip_text(xlsx_path: &Path, entry_name: &str) -> String {
 }
 
 #[test]
+fn symbolic_formulas_prefer_column_keys_over_other_columns_labels() {
+    let ws = temp_ws();
+    let script = r#"
+        const raw = {key: "raw", label: "Length"};
+        const length = {key: "Length", label: "Length (m)"};
+        const cost = {key: "cost", label: "Cost", row_formula: "{Length}*5"};
+        const rows = [
+            {raw: 2000, Length: 2, cost: null},
+            {raw: 3000, Length: 3, cost: {f: "{Length}*5"}},
+            {raw: 4000, Length: 4, cost: {f: "{Length (m)}*5"}}
+        ];
+        return cad.exportXlsx("keys.xlsx", {sheets: [
+            {name: "Label first", headers: [raw, length, cost], rows: rows},
+            {name: "Key first", headers: [length, raw, cost], rows: rows},
+            {name: "Self reference", headers: [
+                {key: "cost", label: "Length", row_formula: "{Length}*5"}, length
+            ], rows: rows}
+        ]});
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("export formula workbook");
+    assert_eq!(out["result"]["ok"], true);
+    let path = ws.path().join("keys.xlsx");
+    for (sheet, column) in [(1, "B"), (2, "A"), (3, "B")] {
+        let xml = read_zip_text(&path, &format!("xl/worksheets/sheet{sheet}.xml"));
+        // Column template, explicit formula, then an unambiguous label alias.
+        for row in 2..=4 {
+            let expected = format!("<f>{column}{row}*5</f>");
+            assert!(xml.contains(&expected), "sheet {sheet} missing {expected}: {xml}");
+        }
+    }
+}
+
+#[test]
 fn cad_eval_export_xlsx_end_to_end_and_workspace_sandbox() {
     let ws = temp_ws();
     let script = r##"
